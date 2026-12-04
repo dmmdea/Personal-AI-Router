@@ -62,7 +62,7 @@ func TestMemoryTotalIsMeminfoMemTotal(t *testing.T) {
 			UsedBytes  uint64 `json:"used_bytes"`
 		} `json:"memory"`
 	}
-	if err := json.Unmarshal(body, &resp); err != nil {
+	if err := json.Unmarshal(wireBytes(body), &resp); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
 	if resp.Memory.TotalBytes != total || resp.Memory.UsedBytes != used {

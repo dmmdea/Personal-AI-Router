@@ -112,10 +112,10 @@ func TestLiveHailoAccelerator(t *testing.T) {
 	// way the HTTP handler does it.
 	body := buildResponse([]GPUInfo{row}, nil, 0,
 		statsSnapshot{GPU: map[string]gpuStat{samplers[0].key: stat}}, "", nil)
-	t.Logf("/v1/node-info body: %s", body)
+	t.Logf("/v1/node-info body: %s", wireBytes(body))
 
 	var typed NodeInfoResponse
-	if err := json.Unmarshal(body, &typed); err != nil {
+	if err := json.Unmarshal(wireBytes(body), &typed); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
 	if len(typed.GPUs) != 1 {

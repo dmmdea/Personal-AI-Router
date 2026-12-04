@@ -225,8 +225,8 @@ func TestFindRKNPUDeviceUnreadableLoad(t *testing.T) {
 	// And the response says the row has no utilization source, rather than
 	// leaving an absent field a client reads as an idle NPU.
 	body := buildResponseAt([]GPUInfo{row}, nil, 0, statsSnapshot{GPU: map[string]gpuStat{row.statsKey: stat}}, "", nil, time.Now())
-	if !strings.Contains(string(body), `"utilization_unavailable":true`) {
-		t.Errorf("response = %s, want utilization_unavailable on the unread NPU", body)
+	if !strings.Contains(string(wireBytes(body)), `"utilization_unavailable":true`) {
+		t.Errorf("response = %s, want utilization_unavailable on the unread NPU", wireBytes(body))
 	}
 }
 

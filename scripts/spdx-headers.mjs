@@ -113,6 +113,7 @@ const STYLE_BY_FILENAME = new Map([
     ['.prettierignore', HASH],
     ['.editorconfig', HASH],
     ['.npmrc', HASH],
+    ['.gitleaksignore', HASH],
 ])
 
 const BINARY_EXTENSIONS = new Set([

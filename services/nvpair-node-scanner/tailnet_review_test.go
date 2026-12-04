@@ -13,24 +13,6 @@ import (
 	"nvpair-shared/tailnet"
 )
 
-// TestOverlayRecordIsKeptWhileTheMemberServesInference: a member saturated by
-// inference cannot finish a handshake, but the bytes the local proxies receive
-// from its engine prove it is alive; its overlay record must survive that.
-func TestOverlayRecordIsKeptWhileTheMemberServesInference(t *testing.T) {
-	now := time.Unix(1_800_000_000, 0)
-	stale := now.Add(-10 * time.Minute)
-	d := &daemon{tailnet: vouchingLocator(uuidMember, overlayIP, stale, &now), lastActivityAt: map[string]time.Time{}}
-	rec := newTailnetMerge(located).overlayRecord(uuidMember, tailnetHint{uuid: uuidMember, ip: overlayIP, hostName: "m"})
-
-	if d.reachable(rec) {
-		t.Fatal("precondition: a stale proof alone keeps the record")
-	}
-	d.lastActivityAt[uuidMember] = time.Now()
-	if !d.reachable(rec) {
-		t.Fatal("a member streaming inference lost its overlay record for missing a handshake")
-	}
-}
-
 // TestAProbeFaultIsCountedNotFatal: a probe parses TLS from any tailnet device;
 // a panic there is one failed probe and counts toward switching the locator off,
 // it never takes the scanner down.

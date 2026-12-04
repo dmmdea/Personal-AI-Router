@@ -230,7 +230,7 @@ func TestDetectIntelGPUsIntegratedRowWireShape(t *testing.T) {
 	const hostUsed uint64 = 25_500_000_000
 	body := buildResponse(gpus, nil, 0, statsSnapshot{MemUsedBytes: hostUsed}, "", nil)
 	var raw map[string]any
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := json.Unmarshal(wireBytes(body), &raw); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
 	row := raw["GPUs"].([]any)[0].(map[string]any)
@@ -253,7 +253,7 @@ func TestDetectIntelGPUsIntegratedRowWireShape(t *testing.T) {
 		t.Error("vram_bytes absent: the shared-pool ceiling is the one memory number this row does know")
 	}
 	if t.Failed() {
-		t.Logf("response body: %s", body)
+		t.Logf("response body: %s", wireBytes(body))
 	}
 }
 

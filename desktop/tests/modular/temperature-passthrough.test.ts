@@ -7,6 +7,7 @@ vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [] } }))
 vi.mock('@/electron/window', () => ({ createOverviewWindow: vi.fn() }))
 
 import { getModularBridgeState } from '@/electron/service-bridge/modular-state'
+import { announceNode, pushNodeInfo } from './helpers/node-hardware'
 import { subscribePush } from '@/electron/service-bridge/push-bus'
 import type { NodeItemMetrics } from '@/shared/types/metrics'
 
@@ -24,21 +25,8 @@ describe('temperature passthrough', () => {
             }
         })
         try {
-            state.handleNotification({
-                source: 'broker',
-                method: 'discovery:nodes-changed',
-                params: {
-                    nodes: [
-                        {
-                            hostUuid: 'uuid-temp-1',
-                            name: 'temp-host-1',
-                            ipAddress: '192.0.2.61',
-                            port: 14318
-                        }
-                    ]
-                }
-            })
-            state.mergeNodeInfoResponse('uuid-temp-1', {
+            announceNode(state, 'uuid-temp-1', '192.0.2.61', 'temp-host-1')
+            pushNodeInfo(state, 'uuid-temp-1', {
                 hostUuid: 'uuid-temp-1',
                 GPUs: [
                     {
@@ -73,7 +61,7 @@ describe('temperature passthrough', () => {
 
             // Only the temperatures move: that is still a telemetry change.
             const before = frames.length
-            state.mergeNodeInfoResponse('uuid-temp-1', {
+            pushNodeInfo(state, 'uuid-temp-1', {
                 hostUuid: 'uuid-temp-1',
                 GPUs: [
                     {
@@ -108,21 +96,8 @@ describe('temperature passthrough', () => {
             }
         })
         try {
-            state.handleNotification({
-                source: 'broker',
-                method: 'discovery:nodes-changed',
-                params: {
-                    nodes: [
-                        {
-                            hostUuid: 'uuid-temp-2',
-                            name: 'temp-host-2',
-                            ipAddress: '192.0.2.62',
-                            port: 14318
-                        }
-                    ]
-                }
-            })
-            state.mergeNodeInfoResponse('uuid-temp-2', {
+            announceNode(state, 'uuid-temp-2', '192.0.2.62', 'temp-host-2')
+            pushNodeInfo(state, 'uuid-temp-2', {
                 hostUuid: 'uuid-temp-2',
                 GPUs: [
                     {

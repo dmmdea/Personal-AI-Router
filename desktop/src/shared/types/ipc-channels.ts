@@ -67,9 +67,15 @@ export interface StartupSettings {
     startHidden: boolean
 }
 
-/** {@link StartupSettings} plus whether this OS has a login item Electron can write. */
+/**
+ * {@link StartupSettings} as the main process reports them, plus whether this OS
+ * has a login item the app can write. `launchAtLogin` is what the OS reports
+ * where a login item is managed, so it reads off for an entry the user disabled
+ * or removed in Task Manager, System Settings or their desktop's startup
+ * settings; elsewhere (an unpackaged build) it is the stored preference.
+ */
 export interface StartupState extends StartupSettings {
-    /** False on Linux, where autostart is not Electron's to manage. */
+    /** False on a platform with no login item the app can write. */
     supported: boolean
 }
 
@@ -110,13 +116,14 @@ export interface IpcChannelMap {
     'service:restart': { request: void; response: void }
     'service:get-log-level': { request: void; response: ModularLogLevel }
     'service:set-log-level': { request: { level: ModularLogLevel }; response: void }
-    /** Launch-at-login preferences plus whether this OS supports a login item. */
+    /** Startup switches as the OS reports them, plus whether this OS supports a login item. */
     'service:get-startup': { request: void; response: StartupState }
     /**
-     * Persist the given startup preferences and rewrite the OS login item from
-     * the merged result. Omitted keys keep their stored value; the response is
-     * the state that was actually written, so the UI reconciles against it
-     * rather than against what it asked for.
+     * Persist the given startup preferences and write the OS login item for the
+     * switch that changed. Omitted keys keep their stored value, and a request
+     * that repeats what the switch showed writes nothing. The response is read
+     * back from the OS, so the UI reconciles against what it took rather than
+     * against what was asked for.
      */
     'service:set-startup': { request: Partial<StartupSettings>; response: StartupState }
     'service:open-log-file': { request: void; response: void }
