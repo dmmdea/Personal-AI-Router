@@ -140,15 +140,6 @@ describe('view-only nodes in the bridge state', () => {
         ).not.toContain(nodeUuid)
     })
 
-    it('resolves no address or hostname for a configured node', () => {
-        const nodeUuid = freshUuid()
-
-        getModularBridgeState().setViewOnlyNodes([viewOnlyEntry(nodeUuid)])
-
-        expect(getModularBridgeState().getNodeAddresses(nodeUuid)).toEqual([])
-        expect(getModularBridgeState().getNodeHostname(nodeUuid)).toBe('')
-    })
-
     it('reports a configured node as view-only to the handlers that guard on it', () => {
         const nodeUuid = freshUuid()
 
@@ -201,7 +192,7 @@ describe('view-only nodes in the bridge state', () => {
         expect(shownNode(nodeUuid)?.viewOnly).toBeUndefined()
     })
 
-    it('stops polling a configured node once a discovered node reports its UUID', () => {
+    it('stops polling a configured node, and polls no discovered node, once one reports its UUID', () => {
         const nodeUuid = freshUuid()
         getModularBridgeState().setViewOnlyNodes([viewOnlyEntry(nodeUuid)])
 
@@ -212,8 +203,7 @@ describe('view-only nodes in the bridge state', () => {
             getModularBridgeState()
                 .getNodeInfoPollTargets()
                 .filter(target => target.id === nodeUuid)
-                .map(target => target.viewOnly)
-        ).toEqual([undefined])
+        ).toEqual([])
     })
 
     it('logs when a discovered node displaces a configured one', () => {

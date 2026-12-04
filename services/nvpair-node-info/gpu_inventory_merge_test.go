@@ -202,7 +202,7 @@ func TestBuildResponseReissuedKeyIsOneRow(t *testing.T) {
 	var got struct {
 		GPUs []GPUInfo `json:"GPUs"`
 	}
-	if err := json.Unmarshal(buildResponse([]GPUInfo{rtxBoot}, nil, 0, snap, "host", nil), &got); err != nil {
+	if err := json.Unmarshal(wireBytes(buildResponse([]GPUInfo{rtxBoot}, nil, 0, snap, "host", nil)), &got); err != nil {
 		t.Fatal(err)
 	}
 	if len(got.GPUs) != 1 {

@@ -81,7 +81,7 @@ const LANE_EDGE = 2
  * node blended into a grey-green line that read as neither, and lines to
  * different nodes could not be told apart where they shared a gutter.
  */
-export interface Lane {
+interface Lane {
     index: number
     count: number
 }
@@ -91,7 +91,7 @@ export interface Lane {
  * spread LANE_GAP apart around the centre, packed closer when the gutter is too
  * narrow to hold them, and always LANE_EDGE clear of its edges.
  */
-export function laneOffset(lane: Lane | undefined, width: number): number {
+function laneOffset(lane: Lane | undefined, width: number): number {
     if (!lane || lane.count <= 1) return 0
     const half = Math.max(0, width / 2 - LANE_EDGE)
     const spread = Math.min(half, ((lane.count - 1) * LANE_GAP) / 2)

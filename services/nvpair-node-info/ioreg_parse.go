@@ -86,7 +86,7 @@ func normalizeIORegistryGPU(entry ioRegistryEntry, name string, systemMemory uin
 	}
 	if isApple {
 		record.vramTotal = systemMemory
-		record.vramUsed = entry.Performance.AllocSystemMemory
+		record.vramUsed = entry.Performance.InUseSystemMemory
 		record.unifiedPool = true
 	} else {
 		record.vramTotal = entry.VRAMTotalMB * 1024 * 1024

@@ -2,19 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { CSSProperties } from 'react'
+import { type EngineType } from '@/shared/types/engines'
 import { type WorkloadEngine } from '@/shared/types/workloads'
+import { EngineDisplayNames } from '@/shared/constants/engines'
 import ollamaIcon from '@/ui/assets/engine-icons/ollama.png?inline'
 import lmStudioIcon from '@/ui/assets/engine-icons/lm-studio.png?inline'
 import llamaCppIcon from '@/ui/assets/engine-icons/llama-cpp.svg?inline'
+import vllmIcon from '@/ui/assets/engine-icons/vllm.svg?inline'
+
+const engineIcons: Record<EngineType, string> = {
+    ollama: ollamaIcon,
+    'lm-studio': lmStudioIcon,
+    'llama-cpp': llamaCppIcon,
+    vllm: vllmIcon
+}
 
 /**
  * Engine badge. PAIR's engines get their logo; any other identifier (a
- * third-party producer on the workload-manager ingress, e.g. `vllm`,
- * `comfyui`) gets a generic monogram so the card still renders.
+ * third-party producer on the workload-manager ingress, e.g. `comfyui`) gets a
+ * generic monogram so the card still renders.
  */
 export default function EngineIcon({ type, size = 32 }: { type: WorkloadEngine; size?: number }) {
     const dimension = `${size}px`
-    const imgStyle: CSSProperties = { width: '100%', height: '100%', objectFit: 'contain' }
     const containerStyle: CSSProperties = {
         width: dimension,
         minWidth: dimension,
@@ -27,28 +36,16 @@ export default function EngineIcon({ type, size = 32 }: { type: WorkloadEngine; 
         overflow: 'hidden'
     }
 
-    if (type === 'ollama') {
+    if (Object.hasOwn(engineIcons, type)) {
+        const engine = type as EngineType
+        const imgStyle: CSSProperties = {
+            width: '100%',
+            height: '100%',
+            objectFit: engine === 'lm-studio' ? 'cover' : 'contain'
+        }
         return (
             <div style={containerStyle}>
-                <img src={ollamaIcon} alt="Ollama" style={imgStyle} />
-            </div>
-        )
-    }
-
-    if (type === 'lm-studio') {
-        imgStyle.objectFit = 'cover'
-
-        return (
-            <div style={containerStyle}>
-                <img src={lmStudioIcon} alt="LM Studio" style={imgStyle} />
-            </div>
-        )
-    }
-
-    if (type === 'llama-cpp') {
-        return (
-            <div style={containerStyle}>
-                <img src={llamaCppIcon} alt="llama.cpp" style={imgStyle} />
+                <img src={engineIcons[engine]} alt={EngineDisplayNames[engine]} style={imgStyle} />
             </div>
         )
     }

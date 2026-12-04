@@ -113,7 +113,7 @@ func TestLiveRockchipNodeInfo(t *testing.T) {
 	}
 
 	body := buildResponseAt(rows, cpu, detectMemoryTotal(), snap, "", nil, time.Now())
-	t.Logf("/v1/node-info body: %s", body)
+	t.Logf("/v1/node-info body: %s", wireBytes(body))
 
 	// The wire shape, on the board that showed the defect: both rows carry the
 	// shared-pool marker and neither carries a used figure. snap.MemUsedBytes
@@ -121,7 +121,7 @@ func TestLiveRockchipNodeInfo(t *testing.T) {
 	var live struct {
 		GPUs []map[string]any `json:"GPUs"`
 	}
-	if err := json.Unmarshal(body, &live); err != nil {
+	if err := json.Unmarshal(wireBytes(body), &live); err != nil {
 		t.Fatalf("unmarshal live response: %v", err)
 	}
 	if len(live.GPUs) != len(rows) {

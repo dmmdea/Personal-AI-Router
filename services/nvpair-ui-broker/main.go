@@ -27,7 +27,7 @@ func main() {
 	scannerPath := flag.String("scanner-path", "", "path to nvpair-node-scanner binary (default: ./nvpair-node-scanner in the current working directory)")
 	nodeInfoPath := flag.String("node-info-path", "", "path to nvpair-node-info binary (default: ./nvpair-node-info in the current working directory)")
 	proxyPath := flag.String("proxy-path", "", "path to nvpair-proxy binary (default: ./nvpair-proxy in the current working directory)")
-	proxyEngines := flag.String("proxy-engines", strings.Join(engines.Names(), ","), "comma-separated engines to front with a proxy; one nvpair-proxy process hosts a facade for each entry")
+	proxyEngines := flag.String("proxy-engines", strings.Join(defaultProxyEngines(), ","), "comma-separated engines to front with a proxy; one nvpair-proxy process hosts a facade for each entry")
 	workloadMgrPath := flag.String("workload-manager-path", "", "path to nvpair-workload-manager binary (default: ./nvpair-workload-manager in the current working directory)")
 	errorsPath := flag.String("errors-path", "", "path to nvpair-errors binary (default: ./nvpair-errors in the current working directory)")
 	engineMgrPath := flag.String("engine-manager-path", "", "path to nvpair-engine-manager binary (default: ./nvpair-engine-manager in the current working directory)")
@@ -317,7 +317,7 @@ func resolveProxyPath(override string) (string, error) {
 func parseProxyEngines(csv string) ([]string, error) {
 	seen := map[string]bool{}
 	var out []string
-	for _, raw := range strings.Split(csv, ",") {
+	for raw := range strings.SplitSeq(csv, ",") {
 		name := strings.TrimSpace(raw)
 		if name == "" {
 			continue
@@ -403,4 +403,19 @@ func resolveSiblingBinary(override, name, flagName string) (string, error) {
 		return "", fmt.Errorf("%s not found in %s (use %s to override): %w", bin, cwd, flagName, err)
 	}
 	return candidate, nil
+}
+
+// defaultProxyEngines is the fork's facade default: every engine except vLLM.
+// Upstream 1.1.1 fronts vLLM on :8000 by default, on every interface, whether or
+// not a vLLM engine is installed; this fleet never binds :8000, and vLLM is not
+// offered on Windows at all. A node that wants the vLLM facade names it in
+// --proxy-engines explicitly.
+func defaultProxyEngines() []string {
+	var out []string
+	for _, name := range engines.Names() {
+		if name != "vllm" {
+			out = append(out, name)
+		}
+	}
+	return out
 }

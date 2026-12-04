@@ -8,9 +8,7 @@ const VIEW_ONLY = 'view-only-uuid'
 const mocks = vi.hoisted(() => ({
     state: {
         getSelfId: vi.fn(() => 'local-node'),
-        isViewOnlyNode: vi.fn((_nodeId: string) => false),
-        getNodeAddresses: vi.fn((_nodeId: string): string[] => []),
-        getNodeHostname: vi.fn((_nodeId: string) => '')
+        isViewOnlyNode: vi.fn((_nodeId: string) => false)
     },
     supervisor: {
         hasProcess: vi.fn(() => true),
@@ -28,10 +26,6 @@ vi.mock('@/electron/service-bridge/modular-state', () => ({
     isProxyEngine: () => false,
     isUpstreamUnreachableError: () => false,
     parseServiceErrors: () => []
-}))
-vi.mock('@/electron/service-bridge/manual-nodes-store', () => ({
-    removeManualNodeEntry: vi.fn(),
-    resolveManualNodeKey: () => null
 }))
 vi.mock('@/electron/model-hub', () => ({ getEngineHubModels: vi.fn() }))
 
@@ -89,7 +83,7 @@ describe('actions aimed at a view-only node', () => {
         await handleServiceBridgeInvoke('nodes:remove-member', { nodeId: 'ordinary-node' })
 
         expect(mocks.supervisor.callProcess).toHaveBeenCalledWith('broker', 'node/remove', {
-            id: 'ordinary-node'
+            nodeId: 'ordinary-node'
         })
     })
 })

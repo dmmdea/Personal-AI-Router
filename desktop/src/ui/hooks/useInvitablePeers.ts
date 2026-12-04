@@ -14,10 +14,8 @@ import { filterInvitablePeers } from '@/ui/utils/invitable-peers'
  * Discovered LAN peers that can be invited: everything the broker has discovered
  * minus current cluster members minus self minus view-only nodes.
  *
- * This is the single source for both the Add Node modal and the cluster settings
- * "Available Nodes to Add" list, so the two can never disagree (the modal used
- * to filter against the overview node store, which is membership-scoped, leaving
- * it perpetually empty).
+ * The Add Node modal and cluster settings share this filter so invite
+ * eligibility uses the same discovery and membership data in both places.
  */
 export function useInvitablePeers(): AvailableNode[] {
     const discoveredNodes = useDiscoveredNodesStore(useShallow(state => state.nodes))
@@ -25,6 +23,9 @@ export function useInvitablePeers(): AvailableNode[] {
     const selfId = useConnectionStore(state => state.selfId)
     const nodesMap = useNodesStore(state => state.nodes)
 
+    // Verified host rows match members and self by UUID. Unverified rows have
+    // separate discovery record IDs, so a copied UUID claim cannot make one
+    // disappear as a member or self. Hostnames are display only.
     return useMemo(
         () => filterInvitablePeers(discoveredNodes, members, selfId, nodesMap),
         [discoveredNodes, members, selfId, nodesMap]

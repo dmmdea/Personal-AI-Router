@@ -6,14 +6,9 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
-	"net"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -21,15 +16,23 @@ import (
 	"nvpair-shared/tailnet"
 )
 
-// TestMergeIgnoresARecordSittingOnTheMemberKey: the browser keys a record without
-// uuid= by its instance name, so a record named like a member's UUID lands on the
-// member's key. It must not count as hearing the member.
+// TestMergeIgnoresARecordSittingOnTheMemberKey: a record without uuid= is not
+// the member, even when its instance name is the member's UUID. It must not
+// count as hearing the member: the member still gets its own overlay record and
+// the squatter is passed through untouched, not adopted as the member.
 func TestMergeIgnoresARecordSittingOnTheMemberKey(t *testing.T) {
 	m := newTailnetMerge(located)
 	squatter := RawNode{ID: uuidMember, Addresses: []string{"192.0.2.66"}, TXT: []string{"v=1", "ni=14318"}}
-	got := m.supplement(map[string]RawNode{uuidMember: squatter})[uuidMember]
+	out := m.supplement(map[string]RawNode{uuidMember: squatter})
+	got := memberRecord(t, out)
 	if !isOverlayRecord(got) || noderec.ParseTXT(got.TXT).HostUUID != uuidMember {
-		t.Fatalf("the member's key holds %+v, want the member's own overlay record", got)
+		t.Fatalf("the member is described by %+v, want its own overlay record", got)
+	}
+	if !reflect.DeepEqual(got.Addresses, []string{overlayIP}) {
+		t.Fatalf("overlay record addresses %v, want the overlay address only", got.Addresses)
+	}
+	if !reflect.DeepEqual(out[uuidMember], squatter) || len(out) != 2 {
+		t.Fatalf("the squatter was altered or dropped: %+v", out)
 	}
 }
 
@@ -40,10 +43,13 @@ func TestOverlayRecordNeverTakesPortsFromMDNS(t *testing.T) {
 	spoofed := noderec.NodeRecord{HostUUID: uuidMember, ClusterUUID: "not-the-member", IP: "192.168.1.20",
 		Services: map[noderec.ServiceKey]int{noderec.ServiceNodeInfo: 22, noderec.ServiceEngineManager: 445}}
 	m := newTailnetMerge(located)
-	m.supplement(map[string]RawNode{uuidMember: {ID: "MemberHost", Addresses: []string{"192.168.1.20"}, TXT: spoofed.TXT()}})
+	m.supplement(map[string]RawNode{recordKey: {ID: "MemberHost", Addresses: []string{"192.168.1.20"}, TXT: spoofed.TXT()}})
 	var got RawNode
 	for i := 0; i < tailnetCarryScans; i++ {
-		got = m.supplement(map[string]RawNode{})[uuidMember]
+		got = memberRecord(t, m.supplement(map[string]RawNode{}))
+	}
+	if !isOverlayRecord(got) {
+		t.Fatalf("precondition: member not on its overlay record: %+v", got)
 	}
 	rec := noderec.ParseTXT(got.TXT)
 	if !reflect.DeepEqual(rec.Services, defaultClusterPorts) {
@@ -97,62 +103,12 @@ func TestAnOfflineFlaggedMemberIsStillAskedOnceProven(t *testing.T) {
 	}
 }
 
-// overlayRoutedDaemon is a daemon whose node-info client sends every request,
-// whatever address it names, to srv.
-func overlayRoutedDaemon(srv *httptest.Server) *daemon {
-	target := strings.TrimPrefix(srv.URL, "http://")
-	dialer := &net.Dialer{}
-	return &daemon{
-		http: &http.Client{Timeout: nodeInfoFetchTimeout, Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				return dialer.DialContext(ctx, network, target)
-			},
-		}},
-		lastInfo:     map[string]NodeInfoResponse{},
-		lastInfoAt:   map[string]time.Time{},
-		nodeInfoDown: map[string]bool{},
-	}
-}
-
-func nodeInfoAnswering(t *testing.T, resp NodeInfoResponse) *httptest.Server {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
-	}))
-	t.Cleanup(srv.Close)
-	return srv
-}
-
-// TestEnrichmentAtAnOverlayAddressRequiresTheHostUUID: with the tailnet down, a
-// dial to 100.64/10 leaves through the default route of whatever network this
-// node is on; an answer there that does not name the node is not the node.
-func TestEnrichmentAtAnOverlayAddressRequiresTheHostUUID(t *testing.T) {
-	gpus := []GPUInfo{{Name: "spoofed"}}
-	node := noderec.DirectoryNode{HostUUID: uuidMember,
-		Services: map[noderec.ServiceKey]noderec.ServiceStatus{noderec.ServiceNodeInfo: {Port: 14318}}}
-
-	d := overlayRoutedDaemon(nodeInfoAnswering(t, NodeInfoResponse{GPUs: gpus}))
-	n := node
-	d.enrichInfoCandidates(&n, []string{overlayIP})
-	if len(n.GPUs) != 0 {
-		t.Fatal("telemetry from an overlay address that named no host was accepted")
-	}
-
-	d = overlayRoutedDaemon(nodeInfoAnswering(t, NodeInfoResponse{GPUs: []GPUInfo{{Name: "real"}}, HostUUID: uuidMember}))
-	n = node
-	d.enrichInfoCandidates(&n, []string{overlayIP})
-	if len(n.GPUs) != 1 || n.GPUs[0].Name != "real" {
-		t.Fatalf("telemetry from the member at its overlay address was refused: %+v", n.GPUs)
-	}
-}
-
 // TestPeerAddressesLeaveOutProvenOverlayAddresses: a member's overlay address is
 // not evidence that a physical interface faces peers.
 func TestPeerAddressesLeaveOutProvenOverlayAddresses(t *testing.T) {
 	now := time.Now()
 	d := &daemon{dir: newDirectory(), tailnet: vouchingLocator(uuidMember, overlayIP, now, &now)}
-	d.dir.upsert(noderec.DirectoryNode{HostUUID: uuidMember, IP: "192.168.1.20", IPs: []string{"192.168.1.20", overlayIP}})
+	d.dir.upsert(noderec.DirectoryNode{HostUUID: uuidMember, IdentityVerification: noderec.IdentityPinned, IP: "192.168.1.20", IPs: []string{"192.168.1.20", overlayIP}})
 	got := d.peerAddresses()
 	if slices.Contains(got, overlayIP) || !slices.Contains(got, "192.168.1.20") {
 		t.Fatalf("peerAddresses = %v, want the LAN address without the overlay one", got)

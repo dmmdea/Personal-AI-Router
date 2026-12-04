@@ -22,6 +22,10 @@ interface UiConfig {
     launchAtLogin: boolean
     /** Whether the login item carries the hidden-start argument, so a launch at sign-in goes straight to the tray with no window. Only affects a login-item launch — starting the app by hand always opens the Overview. */
     startHidden: boolean
+    /** Last app version that attempted to replace an enabled but stale helper. */
+    macHelperRepairAttemptVersion: string
+    /** Replacement attempts for that version, including interrupted attempts. */
+    macHelperRepairAttemptCount: number
 }
 
 const DEFAULTS: UiConfig = {
@@ -29,7 +33,9 @@ const DEFAULTS: UiConfig = {
     modularLogLevel: MODULAR_DEFAULT_LOG_LEVEL,
     macHelperSetupComplete: false,
     launchAtLogin: false,
-    startHidden: true
+    startHidden: true,
+    macHelperRepairAttemptVersion: '',
+    macHelperRepairAttemptCount: 0
 }
 
 let config: UiConfig = { ...DEFAULTS }
@@ -159,5 +165,19 @@ export function isMacHelperSetupComplete(): boolean {
 
 export function setMacHelperSetupComplete(value: boolean): void {
     config.macHelperSetupComplete = value
+    save()
+}
+
+export function getMacHelperRepairAttempts(version: string): number {
+    if (config.macHelperRepairAttemptVersion !== version) return 0
+    // A saved version without a count already consumed its first attempt.
+    return Math.max(1, config.macHelperRepairAttemptCount)
+}
+
+/** Record the attempt and invalidate completed setup before replacing the helper. */
+export function recordMacHelperRepairAttempt(value: string): void {
+    config.macHelperRepairAttemptCount = getMacHelperRepairAttempts(value) + 1
+    config.macHelperRepairAttemptVersion = value
+    config.macHelperSetupComplete = false
     save()
 }

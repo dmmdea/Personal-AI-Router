@@ -82,7 +82,7 @@ func TestRegistryLagAfterDriverReaddKeepsTemperatureOnStartupRow(t *testing.T) {
 	snap := statsSnapshot{GPU: map[string]gpuStat{rtxB.statsKey: {VRAMUsed: 1}}, GPUInventory: []GPUInfo{uhd}}
 	p.mergeInto(&snap)
 	var got struct{ GPUs []GPUInfo }
-	if err := json.Unmarshal(buildResponse([]GPUInfo{uhd, rtxA}, nil, 0, snap, "h", nil), &got); err != nil {
+	if err := json.Unmarshal(wireBytes(buildResponse([]GPUInfo{uhd, rtxA}, nil, 0, snap, "h", nil)), &got); err != nil {
 		t.Fatal(err)
 	}
 	if len(got.GPUs) != 2 || got.GPUs[1].TemperatureCelsius != 53 {

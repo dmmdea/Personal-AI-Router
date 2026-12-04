@@ -111,8 +111,14 @@ interface ReportedOutage {
  */
 const failingNodes = new Map<string, ReportedOutage>()
 
+/**
+ * Start polling the configured view-only machines directly. They are the only
+ * thing this polls: a cluster member's hardware arrives from the broker, so with
+ * no view-only machine configured there is nothing to ask and no timer runs.
+ */
 export function startNodeInfoPoller(): void {
     if (pollTimer) return
+    if (getModularBridgeState().getNodeInfoPollTargets().length === 0) return
 
     pollRun = new AbortController()
     pollNodeInfoOnce()

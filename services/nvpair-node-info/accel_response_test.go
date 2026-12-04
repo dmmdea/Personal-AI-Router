@@ -37,7 +37,7 @@ func TestBuildResponseAcceleratorRow(t *testing.T) {
 	)
 
 	var typed NodeInfoResponse
-	if err := json.Unmarshal(body, &typed); err != nil {
+	if err := json.Unmarshal(wireBytes(body), &typed); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
 	if typed.TelemetryValid {
@@ -60,7 +60,7 @@ func TestBuildResponseAcceleratorRow(t *testing.T) {
 	var raw struct {
 		GPUs []map[string]any `json:"GPUs"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := json.Unmarshal(wireBytes(body), &raw); err != nil {
 		t.Fatalf("decode raw: %v", err)
 	}
 	if _, ok := raw.GPUs[0]["kind"]; ok {

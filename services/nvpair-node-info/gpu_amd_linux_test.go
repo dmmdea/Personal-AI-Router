@@ -203,7 +203,7 @@ func TestDetectAMDGPUsAPURowKeepsItsOwnUsedFigure(t *testing.T) {
 		GPU:          map[string]gpuStat{gpus[0].statsKey: {VRAMUsed: driverUsed, UtilizationPct: 12}},
 	}
 	var raw map[string]any
-	if err := json.Unmarshal(buildResponse(gpus, nil, 0, snap, "", nil), &raw); err != nil {
+	if err := json.Unmarshal(wireBytes(buildResponse(gpus, nil, 0, snap, "", nil)), &raw); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
 	row := raw["GPUs"].([]any)[0].(map[string]any)
@@ -639,7 +639,7 @@ func TestAMDInventoryAndSamplesJoinThroughBuildResponse(t *testing.T) {
 	}, "", nil, now)
 
 	var typed NodeInfoResponse
-	if err := json.Unmarshal(body, &typed); err != nil {
+	if err := json.Unmarshal(wireBytes(body), &typed); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
 	if !typed.TelemetryValid {
