@@ -12,7 +12,8 @@ type Supervisor = ReturnType<typeof getModularSupervisor>
 const mocks = vi.hoisted(() => ({
     state: {
         getSelfId: vi.fn<BridgeState['getSelfId']>(() => 'local-node'),
-        beginLocalEngineOp: vi.fn<BridgeState['beginLocalEngineOp']>()
+        beginLocalEngineOp: vi.fn<BridgeState['beginLocalEngineOp']>(),
+        isViewOnlyNode: vi.fn<BridgeState['isViewOnlyNode']>(() => false)
     },
     supervisor: {
         hasProcess: vi.fn<Supervisor['hasProcess']>(() => true),

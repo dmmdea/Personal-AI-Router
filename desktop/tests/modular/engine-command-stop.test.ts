@@ -13,7 +13,8 @@ const mocks = vi.hoisted(() => ({
     state: {
         getSelfId: vi.fn<BridgeState['getSelfId']>(() => 'local-node'),
         beginLocalEngineOp: vi.fn<BridgeState['beginLocalEngineOp']>(),
-        clearPendingEngineOp: vi.fn<BridgeState['clearPendingEngineOp']>()
+        clearPendingEngineOp: vi.fn<BridgeState['clearPendingEngineOp']>(),
+        isViewOnlyNode: vi.fn<BridgeState['isViewOnlyNode']>(() => false)
     },
     supervisor: {
         hasProcess: vi.fn<Supervisor['hasProcess']>(() => true),

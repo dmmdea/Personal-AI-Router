@@ -44,7 +44,41 @@ import {
     type ProxyEngine,
     type ProxyNodeSource
 } from './proxy-engines'
+import type { ViewOnlyNodeEntry } from './view-only-nodes'
+import { createStructuredLogger } from '@/shared/utils/log'
 
+const log = createStructuredLogger('service-bridge')
+
+// A view-only machine is untrusted, so what it may make the UI hold is bounded.
+export const VIEW_ONLY_MAX_GPUS = 16
+/**
+ * Consecutive unanswered node-info polls after which a view-only card goes
+ * Offline. Two, so one dropped poll does not make a card flicker; the poller
+ * backs off between them, so that is about three poll intervals of silence.
+ */
+const VIEW_ONLY_OFFLINE_AFTER_FAILURES = 2
+
+/**
+ * Age of node-info's last GPU sample beyond which a card's GPU figures are
+ * frozen rather than live. node-info samples every second (nvidia-smi every
+ * 5 s on Windows), so 30 s is several missed samples, not one slow one.
+ */
+const GPU_READINGS_STALE_MS = 30_000
+
+/**
+ * Whether a node-info answer says its GPU readings stopped updating: it has
+ * sampled them (`telemetryValid`) and the last sample is `msSince` old. The UI
+ * read neither field before, so a hung sampler left a card showing the last
+ * figures as if they were live. A node that never samples a GPU sends
+ * `telemetryValid: false` and is never stale.
+ */
+function gpuReadingsStale(obj: JsonObject): boolean {
+    return (
+        obj.telemetryValid === true &&
+        typeof obj.msSince === 'number' &&
+        obj.msSince > GPU_READINGS_STALE_MS
+    )
+}
 // Live node sources are the reverse proxies, relayed through the broker, and
 // the broker's consolidated discovery snapshot. Electron does not consume
 // worker discovery protocols directly.
@@ -106,6 +140,8 @@ interface NodeHardware {
     cpu: ModularCpu | null
     memory: ModularMemory | null
     telemetryTimestamp?: number
+    // node-info's GPU sample is older than GPU_READINGS_STALE_MS (gpuReadingsStale).
+    gpuReadingsStale?: boolean
     // Node-level list of inference-ready hardware ids from broker hardware, mapped
     // straight to SystemTopology.inferenceHardwareIds. undefined = the backend
     // does not report readiness yet (UI shows all GPUs). See the routing
@@ -423,10 +459,14 @@ function parseWorkload(value: JsonValue | undefined): Workload | null {
     const id = stringValue(obj.id)
     if (!id) return null
     // The workload-manager stamps the engine-manager id (`lmstudio`); map it onto
-    // our closed `EngineType` union (`lm-studio`) before narrowing so LM Studio
-    // jobs are not silently dropped.
-    const engine = engineTypeFromManagerName(stringValue(obj.engine))
-    if (!engine) return null
+    // our closed `EngineType` union (`lm-studio`) so LM Studio jobs are not
+    // silently dropped. An identifier outside the union comes from a third-party
+    // producer on the workload-manager's loopback ingress (`vllm`, `comfyui`, …):
+    // the broker stored that workload, so the desktop keeps the raw identifier
+    // instead of dropping the card.
+    const engineRaw = stringValue(obj.engine)
+    if (!engineRaw) return null
+    const engine = engineTypeFromManagerName(engineRaw) ?? engineRaw
     const stateValue = stringValue(obj.state)
     if (!isWorkloadState(stateValue)) return null
 
@@ -649,10 +689,13 @@ function normalizeLastSeen(value: number): number {
  * shown holding 25.5 GB of the box's 66 GB.
  *
  * A row with dedicated memory always has a figure — 0 from a discrete card is
- * a real reading, or a pre-first-sample gap the chart already handles — so the
- * question is only ever asked of a unified row.
+ * a real reading, or a pre-first-sample gap the chart already handles. A row
+ * with no memory at all (vram_bytes absent, as for a Coral Edge TPU) has
+ * nothing to chart: its 0-of-0 series drew a flat line at zero with no legend
+ * row on the node's chart.
  */
 function reportsMemoryUsage(gpu: ModularGpu): boolean {
+    if (gpu.vramBytes <= 0) return false
     return !(gpu.memoryPool === MEMORY_POOL_UNIFIED && gpu.vramUsedBytes === 0)
 }
 
@@ -722,7 +765,7 @@ function modelItem(name: string, loaded = false): ModelItem {
     }
 }
 
-function toNodeItem(node: ModularNode, selfId: string | null): NodeItem {
+function toNodeItem(node: ModularNode, selfId: string | null, viewOnly = false): NodeItem {
     const ipAddress = primaryNodeAddress(node)
     const addresses = nodeAddresses(node)
     // `NodeItem.port` is the node's primary reachable service port: a live
@@ -767,7 +810,9 @@ function toNodeItem(node: ModularNode, selfId: string | null): NodeItem {
         // discovery/node-info plane reports no OS for remote nodes, so they fall
         // back to a placeholder. Remote OS is not reported by the current
         // discovery/node-info contract.
-        os: node.id === selfId ? platformDisplayName(currentPlatform()) : 'Windows'
+        os: node.id === selfId ? platformDisplayName(currentPlatform()) : 'Windows',
+        ...(viewOnly ? { viewOnly: true } : {}),
+        ...(node.gpuReadingsStale ? { gpuReadingsStale: true } : {})
     }
 }
 
@@ -945,7 +990,8 @@ function nodeHardwareValue(
         // own inference_ready flags decide (see inferenceReadyIds).
         inferenceHardwareIds:
             optionalStringArrayValue(info.inference_hardware_ids) ?? inferenceReadyIds(rowId, gpus),
-        telemetryTimestamp: observedAt > 0 ? observedAt : undefined
+        telemetryTimestamp: observedAt > 0 ? observedAt : undefined,
+        gpuReadingsStale: gpuReadingsStale(info)
     }
 }
 
@@ -1053,6 +1099,7 @@ function sameNode(left: ModularNode, right: ModularNode): boolean {
         left.reachableAddress === right.reachableAddress &&
         left.nodeInfoPort === right.nodeInfoPort &&
         left.nodeInfoUp === right.nodeInfoUp &&
+        Boolean(left.gpuReadingsStale) === Boolean(right.gpuReadingsStale) &&
         // Order matters for the broker's list and only for it: that order is the
         // node's own ranking of where to reach it.
         sameStringList(left.brokerAddresses, right.brokerAddresses) &&
@@ -1086,8 +1133,43 @@ function sameModelsByEngine(
     return true
 }
 
+/** A configured view-only machine: a poll target and a card, and nothing a service hears of. */
+function viewOnlyModularNode(entry: ViewOnlyNodeEntry): ModularNode {
+    return {
+        id: entry.nodeUuid,
+        sources: [],
+        name: entry.name,
+        host: entry.address,
+        trusted: false,
+        clustered: false,
+        nodeInfoPort: entry.port,
+        nodeInfoUp: true,
+        brokerAddresses: [entry.address],
+        proxyAddresses: [],
+        reachableAddress: entry.address,
+        gpus: [],
+        cpu: null,
+        memory: null,
+        models: [],
+        modelsByEngine: {},
+        loadedByEngine: {},
+        downloadedByEngine: {},
+        engines: emptyEngines(),
+        lastSeen: Date.now()
+    }
+}
+
 class ModularBridgeState {
     private nodes = new Map<string, ModularNode>()
+    /**
+     * Configured view-only machines, keyed by their configured UUID. Held apart
+     * from {@link nodes} on purpose: everything that reaches a service, the
+     * broker's snapshot handling, the remote-engine sweep, the invitable list and
+     * engine status, walks `nodes`, so a machine kept out of it cannot be sent
+     * anywhere, invited, removed by a snapshot, or merged with a discovered node.
+     * It reaches the renderer only as a node card and its metrics.
+     */
+    private viewOnlyNodes = new Map<string, ModularNode>()
     private metricTimestamps = new Map<string, number>()
     private brokerNodeIds = new Set<string>()
     private withdrawnPeerIds = new Set<string>()
@@ -1216,6 +1298,9 @@ class ModularBridgeState {
         for (const node of Array.from(this.nodes.values())) {
             nodes[node.id] = toNodeItem(node, this.selfId)
         }
+        for (const node of Array.from(this.viewOnlyNodes.values())) {
+            nodes[node.id] = toNodeItem(node, this.selfId, true)
+        }
         return {
             nodes,
             fetchedNodes: true
@@ -1283,6 +1368,7 @@ class ModularBridgeState {
         const trimmed = nodeUuid.trim()
         if (!trimmed || this.selfId === trimmed) return
         this.selfId = trimmed
+        this.evictViewOnlyNode(trimmed)
         emitBridgePush('state:request-refresh', undefined)
     }
 
@@ -1379,6 +1465,149 @@ class ModularBridgeState {
                 clustered: node.clustered
             }
         })
+    }
+
+    /**
+     * What the direct node-info poller asks: the configured view-only machines, and
+     * nothing else. A cluster member's hardware comes from the broker
+     * (`discovery:node-info`), never from a poll made here.
+     *
+     * Each is polled at its one configured address whatever its last answer said,
+     * so one that stopped matching its UUID can recover.
+     */
+    getNodeInfoPollTargets(): { id: string; hosts: string[]; port: number; viewOnly?: boolean }[] {
+        return Array.from(this.viewOnlyNodes.values(), node => ({
+            id: node.id,
+            hosts: [node.reachableAddress],
+            port: node.nodeInfoPort,
+            viewOnly: true
+        }))
+    }
+
+    /**
+     * Load the configured view-only machines, replacing any earlier set. One whose
+     * UUID is already a discovered node, or is this machine, is left out: the real
+     * node wins, and a view-only card must never stand in for one.
+     */
+    setViewOnlyNodes(entries: readonly ViewOnlyNodeEntry[]): void {
+        const next = new Map<string, ModularNode>()
+        for (const entry of entries) {
+            if (this.nodes.has(entry.nodeUuid) || entry.nodeUuid === this.selfId) {
+                log.warn({
+                    sublevel: 'view-only-nodes',
+                    message: 'View-only node skipped: its UUID belongs to a discovered node',
+                    data: { nodeId: entry.nodeUuid }
+                })
+                continue
+            }
+            next.set(entry.nodeUuid, viewOnlyModularNode(entry))
+        }
+        for (const nodeId of this.viewOnlyNodes.keys()) {
+            if (!next.has(nodeId)) emitBridgePush('nodes:remove', nodeId)
+        }
+        this.viewOnlyNodes = next
+        for (const node of next.values()) this.emitViewOnlyNodeChanged(node)
+    }
+
+    /** Whether `nodeId` is a view-only machine, which no cluster or engine action may target. */
+    isViewOnlyNode(nodeId: string): boolean {
+        return this.viewOnlyNodes.has(nodeId)
+    }
+
+    /** A discovered node claimed the UUID, so the configured entry gives way to it. */
+    private evictViewOnlyNode(nodeId: string): void {
+        if (!this.viewOnlyNodes.delete(nodeId)) return
+        log.warn({
+            sublevel: 'view-only-nodes',
+            message: 'View-only node dropped: a discovered node reports its UUID',
+            data: { nodeId }
+        })
+        emitBridgePush('nodes:remove', nodeId)
+    }
+
+    private emitViewOnlyNodeChanged(node: ModularNode): void {
+        emitBridgePush('nodes:upsert', toNodeItem(node, this.selfId, true))
+        emitBridgePush('metrics:update', toMetrics(node, Date.now()))
+    }
+
+    /**
+     * A view-only machine whose node-info stopped answering goes Offline.
+     *
+     * Its card was created up and only an answer naming another machine took it
+     * down, so a powered-off or unreachable view-only machine stayed Active with
+     * its last readings for as long as the app ran (register N-36). Nothing but
+     * the poll knows it is there, so the poll's silence is the signal. The card
+     * comes back with the next answer that names it (mergeViewOnlyTelemetry).
+     */
+    noteViewOnlyNodeSilent(nodeId: string, consecutiveFailures: number): void {
+        const node = this.viewOnlyNodes.get(nodeId)
+        if (!node || !node.nodeInfoUp) return
+        if (consecutiveFailures < VIEW_ONLY_OFFLINE_AFTER_FAILURES) return
+        const next: ModularNode = { ...node, nodeInfoUp: false }
+        this.viewOnlyNodes.set(next.id, next)
+        this.emitViewOnlyNodeChanged(next)
+    }
+
+    private mergeViewOnlyTelemetry(node: ModularNode, obj: JsonObject): void {
+        // The machine names itself, so its answer counts only when it names the
+        // configured UUID. Any other answer, or none, also drops what an earlier
+        // answer showed: a different machine may now sit at that address.
+        if (stringValue(obj.hostUuid) !== node.id) {
+            const cleared = !node.nodeInfoUp && !node.cpu && !node.memory && node.gpus.length === 0
+            if (cleared) return
+            const next: ModularNode = {
+                ...node,
+                gpus: [],
+                cpu: null,
+                memory: null,
+                inferenceHardwareIds: undefined,
+                nodeInfoUp: false
+            }
+            this.viewOnlyNodes.set(next.id, next)
+            this.emitViewOnlyNodeChanged(next)
+            return
+        }
+
+        const gpus = gpuArrayValue(obj.GPUs).slice(0, VIEW_ONLY_MAX_GPUS)
+        const cpu = cpuValue(obj.cpu)
+        const memory = memoryValue(obj.memory)
+        const inferenceHardwareIds =
+            optionalStringArrayValue(obj.inference_hardware_ids) ?? inferenceReadyIds(node.id, gpus)
+        const stale = gpuReadingsStale(obj)
+        const next: ModularNode = {
+            ...node,
+            gpus,
+            cpu,
+            memory,
+            inferenceHardwareIds,
+            nodeInfoUp: true,
+            gpuReadingsStale: stale
+        }
+        this.viewOnlyNodes.set(next.id, next)
+        // Measurements move on every answer and are not inventory: when nothing but
+        // them changed, only the chart needs to hear about it.
+        if (
+            node.nodeInfoUp &&
+            Boolean(node.gpuReadingsStale) === stale &&
+            sameHardwareInventory(node, next)
+        ) {
+            emitBridgePush('metrics:update', toMetrics(next, Date.now()))
+            return
+        }
+        this.emitViewOnlyNodeChanged(next)
+    }
+
+    /**
+     * Merge a direct node-info answer. Only a view-only machine is ever polled
+     * directly, so an answer for any other id is dropped; a cluster member's
+     * hardware arrives through the broker (applyNodeHardware).
+     */
+    mergeNodeInfoResponse(nodeId: string, response: JsonValue): void {
+        const obj = objectValue(response)
+        if (!obj) return
+        const node = this.viewOnlyNodes.get(nodeId)
+        if (!node) return
+        this.mergeViewOnlyTelemetry(node, obj)
     }
 
     private applyNodeHardware(nodeId: string, response: JsonValue): void {
@@ -2708,6 +2937,7 @@ class ModularBridgeState {
     }
 
     private upsertNode(node: ModularNode, source?: BrokerNodeSource): void {
+        this.evictViewOnlyNode(node.id)
         if (source === 'broker') {
             this.withdrawnPeerIds.delete(node.id)
         } else if (this.withdrawnPeerIds.has(node.id)) {

@@ -8,7 +8,8 @@ const mocks = vi.hoisted(() => ({
         getSelfId: vi.fn(() => 'local-node'),
         getProxyPort: vi.fn(() => 11434),
         beginLocalEngineOp: vi.fn(),
-        failLocalEngineOp: vi.fn()
+        failLocalEngineOp: vi.fn(),
+        isViewOnlyNode: vi.fn(() => false)
     },
     supervisor: {
         hasProcess: vi.fn(() => true),

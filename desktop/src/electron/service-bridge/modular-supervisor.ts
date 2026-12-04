@@ -36,6 +36,7 @@ import { emitBridgePush } from './broadcaster'
 import { parseEngineSettings } from './engine-settings'
 import { resolvePullCatchError } from './pull-error-handling'
 import { serviceLogLevel } from './service-log-level'
+import { startNodeInfoPoller, stopNodeInfoPoller } from './node-info-poller'
 import { engineManagerName } from '@/shared/utils/engines'
 import { isFirstRun } from '@/electron/config/ui-config'
 import { parseClusterNodes, parseInvite, parseNodeIdentity } from './cluster-json'
@@ -48,6 +49,7 @@ import {
     isModularLogLevel,
     type ModularLogLevel
 } from '@/shared/constants/modular-runtime'
+import { loadViewOnlyNodes } from './view-only-nodes'
 import {
     MODULAR_RUNTIME_BINARIES,
     modularBinaryFileName
@@ -307,7 +309,9 @@ function emptyLocalEngineBridge(): LocalEngineBridge {
  *   `settings/*` and `cluster:` for the rest. Local inference jobs arrive on the
  *   broker's `workloads:subscribe` stream.
  * - Hardware snapshots arrive through the broker's discovery subscription,
- *   alongside node identity and service inventory.
+ *   alongside node identity and service inventory. The one direct HTTP poll left
+ *   (`/v1/node-info`, see `node-info-poller.ts`) asks configured view-only
+ *   machines only, which the broker never discovers.
  */
 class ModularSupervisor {
     private processes = new Map<ModularProcessName, JsonRpcSubprocess>()
@@ -519,6 +523,12 @@ class ModularSupervisor {
 
         this.isReady = true
         this.updateReadiness()
+        // View-only machines are shown from local config and polled by this app
+        // alone; nothing here hands them to the broker. They are the only machines
+        // polled directly (a no-op when none are configured); cluster members get
+        // their hardware from the broker.
+        getModularBridgeState().setViewOnlyNodes(loadViewOnlyNodes())
+        startNodeInfoPoller()
         log.info({ sublevel: 'lifecycle', message: 'Started modular service processes' })
     }
 
@@ -526,6 +536,7 @@ class ModularSupervisor {
         // Mark teardown first so the broker's exit during stop() is treated as a
         // deliberate shutdown, not a crash.
         this.shuttingDown = true
+        stopNodeInfoPoller()
         if (this.remoteStatusDebounceTimer) {
             clearTimeout(this.remoteStatusDebounceTimer)
             this.remoteStatusDebounceTimer = null
