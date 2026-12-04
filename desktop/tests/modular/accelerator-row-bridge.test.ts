@@ -7,6 +7,7 @@ vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [] } }))
 vi.mock('@/electron/window', () => ({ createOverviewWindow: vi.fn() }))
 
 import { getModularBridgeState } from '@/electron/service-bridge/modular-state'
+import { announceNode, pushNodeInfo } from './helpers/node-hardware'
 import { subscribePush } from '@/electron/service-bridge/push-bus'
 import type { NodeItemMetrics } from '@/shared/types/metrics'
 import { KIND_ACCELERATOR, showsVram } from '@/ui/utils/hardware-rows'
@@ -24,21 +25,8 @@ describe('non-GPU rows through the bridge', () => {
             }
         })
         try {
-            state.handleNotification({
-                source: 'broker',
-                method: 'discovery:nodes-changed',
-                params: {
-                    nodes: [
-                        {
-                            hostUuid: 'uuid-accel-1',
-                            name: 'accel-host-1',
-                            ipAddress: '192.0.2.71',
-                            port: 14318
-                        }
-                    ]
-                }
-            })
-            state.mergeNodeInfoResponse('uuid-accel-1', {
+            announceNode(state, 'uuid-accel-1', '192.0.2.71', 'accel-host-1')
+            pushNodeInfo(state, 'uuid-accel-1', {
                 hostUuid: 'uuid-accel-1',
                 GPUs: [
                     {
@@ -88,22 +76,9 @@ describe('non-GPU rows through the bridge', () => {
             hostUuid: 'uuid-accel-2',
             GPUs: [{ name: 'Hailo-8L', kind: 'npu', temperature_celsius: 41 }]
         }
-        state.handleNotification({
-            source: 'broker',
-            method: 'discovery:nodes-changed',
-            params: {
-                nodes: [
-                    {
-                        hostUuid: 'uuid-accel-2',
-                        name: 'accel-host-2',
-                        ipAddress: '192.0.2.72',
-                        port: 14318
-                    }
-                ]
-            }
-        })
-        state.mergeNodeInfoResponse('uuid-accel-2', seed)
-        state.mergeNodeInfoResponse('uuid-accel-2', {
+        announceNode(state, 'uuid-accel-2', '192.0.2.72', 'accel-host-2')
+        pushNodeInfo(state, 'uuid-accel-2', seed)
+        pushNodeInfo(state, 'uuid-accel-2', {
             ...seed,
             GPUs: [{ name: 'Hailo-8L', kind: 'npu', temperature_celsius: 46 }]
         })

@@ -102,30 +102,32 @@ func (m *tailnetMerge) supplement(seen map[string]RawNode) (out map[string]RawNo
 		}
 	}()
 	hints := m.locate()
-	for k, n := range seen {
+	// The scanner keys the browser by discoveryRecordId, not by uuid, so "heard"
+	// is a property of the records' TXT, not of the map's keys. A heard record is
+	// left exactly as the member published it: its record ID covers its
+	// addresses, and rewriting them would mint a new unverified candidate for a
+	// peer that is already known. The overlay address reaches a verified peer
+	// through withOverlay when its authenticated record is published.
+	heard := make(map[string]bool, len(seen))
+	for _, n := range seen {
 		uuid := UUIDFromTXT(n.TXT)
-		if uuid == "" {
+		if uuid == "" || isOverlayRecord(n) {
 			continue
 		}
 		m.lastHeard[uuid] = n
 		delete(m.silent, uuid)
-		if h, ok := hints[uuid]; ok {
-			seen[k] = withAddress(n, h.ip)
-		}
+		heard[uuid] = true
 	}
 	for uuid, h := range hints {
-		// Heard means a record that names this member. The browser falls back to
-		// the instance name for a record without uuid=, so a record that merely
-		// sits on the member's key must not stand in for the member.
-		if n, onKey := seen[uuid]; onKey && UUIDFromTXT(n.TXT) == uuid {
+		if heard[uuid] {
 			continue
 		}
 		m.silent[uuid]++
 		if last, ok := m.lastHeard[uuid]; ok && m.silent[uuid] < tailnetCarryScans {
-			seen[uuid] = withAddress(last, h.ip)
+			seen[last.ID+"|carry|"+uuid] = last
 			continue
 		}
-		seen[uuid] = m.overlayRecord(uuid, h)
+		seen[h.ip+"|overlay|"+uuid] = m.overlayRecord(uuid, h)
 	}
 	return seen
 }
@@ -152,14 +154,25 @@ func (m *tailnetMerge) overlayRecord(uuid string, h tailnetHint) RawNode {
 	}
 }
 
-// withAddress returns n with ip added to its resolved addresses (a copy; the
-// browser's stored records are never aliased).
-func withAddress(n RawNode, ip string) RawNode {
-	if slices.Contains(n.Addresses, ip) {
-		return n
+// withOverlay returns a verified peer's own ranked addresses with the overlay
+// addresses the locator proved for it in the last slots inside the
+// noderec.MaxAdvertisedIPs cap. The peer's order is authoritative, so it is kept
+// as reported (netpick.Candidates would re-rank it); only the member's lowest
+// ranked addresses give way when the list is full.
+func withOverlay(addrs, overlay []string) []string {
+	var tail []string
+	for _, a := range overlay {
+		if a != "" && !slices.Contains(addrs, a) && !slices.Contains(tail, a) && len(tail) < noderec.MaxAdvertisedIPs {
+			tail = append(tail, a)
+		}
 	}
-	n.Addresses = append(slices.Clone(n.Addresses), ip)
-	return n
+	if len(tail) == 0 {
+		return addrs
+	}
+	room := noderec.MaxAdvertisedIPs - len(tail)
+	out := make([]string, 0, noderec.MaxAdvertisedIPs)
+	out = append(out, addrs[:min(len(addrs), room)]...)
+	return append(out, tail...)
 }
 
 // tailnetCandidates is netpick.Candidates for a member with a proven overlay

@@ -229,7 +229,7 @@ func TestHailoPresenceAccelerators(t *testing.T) {
 	}
 	// No sampler ever feeds a presence row, so on the wire it always says
 	// its utilization is unavailable.
-	body := string(buildResponse(rows, nil, 0, statsSnapshot{}, "", nil))
+	body := string(wireBytes(buildResponse(rows, nil, 0, statsSnapshot{}, "", nil)))
 	if !strings.Contains(body, `"utilization_unavailable":true`) {
 		t.Errorf("presence row on the wire = %s, want utilization_unavailable", body)
 	}

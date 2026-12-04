@@ -7,6 +7,7 @@ vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [] } }))
 vi.mock('@/electron/window', () => ({ createOverviewWindow: vi.fn() }))
 
 import { getModularBridgeState } from '@/electron/service-bridge/modular-state'
+import { announceNode, pushNodeInfo } from './helpers/node-hardware'
 import { subscribePush } from '@/electron/service-bridge/push-bus'
 import { MEMORY_POOL_UNIFIED } from '@/shared/constants/hardware'
 import type { NodeItemMetrics } from '@/shared/types/metrics'
@@ -36,14 +37,6 @@ function gpuId(nodeUuid: string, index: number): string {
     return `${nodeUuid}:gpu:${index}`
 }
 
-function announce(state: ReturnType<typeof getModularBridgeState>, uuid: string, ip: string) {
-    state.handleNotification({
-        source: 'broker',
-        method: 'discovery:nodes-changed',
-        params: { nodes: [{ hostUuid: uuid, name: uuid, ipAddress: ip, port: 14318 }] }
-    })
-}
-
 function latestFrame(uuid: string, merge: () => void): NodeItemMetrics['current'] {
     const frames: NodeItemMetrics[] = []
     const unsubscribe = subscribePush(event => {
@@ -67,9 +60,9 @@ describe('rows with no utilization source', () => {
         // A desktop with an idle RTX 5060 (no utilization_percent: it measured
         // 0), a UHD 630 and a Hailo-8L that has no busy counter at all.
         const state = getModularBridgeState()
-        announce(state, 'uuid-hailo-1', '192.0.2.91')
+        announceNode(state, 'uuid-hailo-1', '192.0.2.91')
         const current = latestFrame('uuid-hailo-1', () =>
-            state.mergeNodeInfoResponse('uuid-hailo-1', {
+            pushNodeInfo(state, 'uuid-hailo-1', {
                 hostUuid: 'uuid-hailo-1',
                 GPUs: [
                     { name: 'NVIDIA GeForce RTX 5060', vram_bytes: 8279556096 },
@@ -109,9 +102,9 @@ describe('rows with no utilization source', () => {
         // an idle GPU. Nothing distinguishes them, so both keep their series —
         // the pre-flag behaviour, unchanged.
         const state = getModularBridgeState()
-        announce(state, 'uuid-old-1', '192.0.2.92')
+        announceNode(state, 'uuid-old-1', '192.0.2.92')
         const current = latestFrame('uuid-old-1', () =>
-            state.mergeNodeInfoResponse('uuid-old-1', {
+            pushNodeInfo(state, 'uuid-old-1', {
                 hostUuid: 'uuid-old-1',
                 GPUs: [
                     { name: 'NVIDIA GeForce RTX 5060', vram_bytes: 8279556096 },
@@ -129,13 +122,13 @@ describe('rows with no utilization source', () => {
 
     it('treats a row gaining the flag as a change', () => {
         const state = getModularBridgeState()
-        announce(state, 'uuid-flag-1', '192.0.2.93')
+        announceNode(state, 'uuid-flag-1', '192.0.2.93')
         const before = {
             hostUuid: 'uuid-flag-1',
             GPUs: [{ name: 'Intel UHD Graphics 630 (Coffee Lake, Gen 9.5)', vram_bytes: 1 }]
         }
-        state.mergeNodeInfoResponse('uuid-flag-1', before)
-        state.mergeNodeInfoResponse('uuid-flag-1', {
+        pushNodeInfo(state, 'uuid-flag-1', before)
+        pushNodeInfo(state, 'uuid-flag-1', {
             ...before,
             GPUs: [{ ...before.GPUs[0], utilization_unavailable: true }]
         })
@@ -245,8 +238,8 @@ describe('rows with no utilization source', () => {
 describe('rows no engine can use', () => {
     it('falls back to CPU and RAM on a board whose devices are a Mali GPU and an NPU', () => {
         const state = getModularBridgeState()
-        announce(state, 'uuid-opi-1', '192.0.2.95')
-        state.mergeNodeInfoResponse('uuid-opi-1', {
+        announceNode(state, 'uuid-opi-1', '192.0.2.95')
+        pushNodeInfo(state, 'uuid-opi-1', {
             hostUuid: 'uuid-opi-1',
             GPUs: [
                 {
@@ -293,8 +286,8 @@ describe('rows no engine can use', () => {
         // in no particular order; the bridge sorts NVIDIA first, and the
         // readiness list must follow the rows to their new positions.
         const state = getModularBridgeState()
-        announce(state, 'uuid-mixed-1', '192.0.2.96')
-        state.mergeNodeInfoResponse('uuid-mixed-1', {
+        announceNode(state, 'uuid-mixed-1', '192.0.2.96')
+        pushNodeInfo(state, 'uuid-mixed-1', {
             hostUuid: 'uuid-mixed-1',
             GPUs: [
                 {
@@ -320,8 +313,8 @@ describe('rows no engine can use', () => {
 
     it('lets a node-level readiness list win over the row flags', () => {
         const state = getModularBridgeState()
-        announce(state, 'uuid-list-1', '192.0.2.97')
-        state.mergeNodeInfoResponse('uuid-list-1', {
+        announceNode(state, 'uuid-list-1', '192.0.2.97')
+        pushNodeInfo(state, 'uuid-list-1', {
             hostUuid: 'uuid-list-1',
             inference_hardware_ids: ['uuid-list-1:gpu:1'],
             GPUs: [

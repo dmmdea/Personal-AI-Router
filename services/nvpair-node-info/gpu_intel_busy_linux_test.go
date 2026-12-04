@@ -488,7 +488,7 @@ func TestIntelUtilizationWireShape(t *testing.T) {
 		t.Helper()
 		var raw map[string]any
 		body := buildResponse(gpus, nil, 0, snap, "", nil)
-		if err := json.Unmarshal(body, &raw); err != nil {
+		if err := json.Unmarshal(wireBytes(body), &raw); err != nil {
 			t.Fatalf("decode: %v", err)
 		}
 		return raw["GPUs"].([]any)[0].(map[string]any)

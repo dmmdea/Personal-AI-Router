@@ -203,7 +203,7 @@ func hailoWire(t *testing.T, s *hailoSampler) string {
 	c := &statsCollector{accels: []*hailoSampler{s}}
 	snap := &statsSnapshot{}
 	c.mergeAccelStats(snap)
-	body := string(buildResponse([]GPUInfo{row}, nil, 0, *snap, "", nil))
+	body := string(wireBytes(buildResponse([]GPUInfo{row}, nil, 0, *snap, "", nil)))
 	start := strings.Index(body, `"GPUs":[`)
 	if start < 0 {
 		t.Fatalf("no gpus array in %s", body)

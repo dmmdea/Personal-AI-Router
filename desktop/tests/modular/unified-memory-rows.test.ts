@@ -7,6 +7,7 @@ vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [] } }))
 vi.mock('@/electron/window', () => ({ createOverviewWindow: vi.fn() }))
 
 import { getModularBridgeState } from '@/electron/service-bridge/modular-state'
+import { announceNode, pushNodeInfo } from './helpers/node-hardware'
 import { subscribePush } from '@/electron/service-bridge/push-bus'
 import { MEMORY_POOL_UNIFIED } from '@/shared/constants/hardware'
 import type { NodeItemMetrics } from '@/shared/types/metrics'
@@ -44,15 +45,6 @@ function gpuId(nodeUuid: string, index: number): string {
     return `${nodeUuid}:gpu:${index}`
 }
 
-/** Registers a node with the bridge so mergeNodeInfoResponse has somewhere to land. */
-function announce(state: ReturnType<typeof getModularBridgeState>, uuid: string, ip: string) {
-    state.handleNotification({
-        source: 'broker',
-        method: 'discovery:nodes-changed',
-        params: { nodes: [{ hostUuid: uuid, name: uuid, ipAddress: ip, port: 14318 }] }
-    })
-}
-
 describe('unified memory rows', () => {
     it('carries memory_pool through and emits no VRAM series for an unmeasured pool', () => {
         // The measured host: a discrete NVIDIA A2 plus the Coffee Lake iGPU
@@ -66,8 +58,8 @@ describe('unified memory rows', () => {
             }
         })
         try {
-            announce(state, 'uuid-igpu-1', '192.0.2.81')
-            state.mergeNodeInfoResponse('uuid-igpu-1', {
+            announceNode(state, 'uuid-igpu-1', '192.0.2.81')
+            pushNodeInfo(state, 'uuid-igpu-1', {
                 hostUuid: 'uuid-igpu-1',
                 GPUs: [
                     {
@@ -136,8 +128,8 @@ describe('unified memory rows', () => {
             }
         })
         try {
-            announce(state, 'uuid-apu-1', '192.0.2.82')
-            state.mergeNodeInfoResponse('uuid-apu-1', {
+            announceNode(state, 'uuid-apu-1', '192.0.2.82')
+            pushNodeInfo(state, 'uuid-apu-1', {
                 hostUuid: 'uuid-apu-1',
                 GPUs: [
                     {
@@ -168,7 +160,7 @@ describe('unified memory rows', () => {
         // whose node-info was upgraded mid-session would otherwise keep
         // rendering the old label forever.
         const state = getModularBridgeState()
-        announce(state, 'uuid-igpu-2', '192.0.2.83')
+        announceNode(state, 'uuid-igpu-2', '192.0.2.83')
         const before = {
             hostUuid: 'uuid-igpu-2',
             GPUs: [
@@ -178,12 +170,12 @@ describe('unified memory rows', () => {
                 }
             ]
         }
-        state.mergeNodeInfoResponse('uuid-igpu-2', before)
+        pushNodeInfo(state, 'uuid-igpu-2', before)
         expect(
             state.getNodesInitial().nodes['uuid-igpu-2'].topology.gpus[0].memoryPool
         ).toBeUndefined()
 
-        state.mergeNodeInfoResponse('uuid-igpu-2', {
+        pushNodeInfo(state, 'uuid-igpu-2', {
             ...before,
             GPUs: [{ ...before.GPUs[0], memory_pool: 'unified' }]
         })

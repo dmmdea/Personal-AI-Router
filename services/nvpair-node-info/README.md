@@ -5,28 +5,65 @@ SPDX-License-Identifier: Apache-2.0
 
 # nvpair-node-info
 
-A Go service that exposes this machine's hardware inventory (GPUs, CPU, physical memory) over a small HTTP API at `/v1/node-info`. It advertises nothing over mDNS itself — its parent (the broker) registers its `ni` port with the `nvpair-node-scanner` discovery daemon, which folds it into this node's single `_nvpair-node` record and fetches `/v1/node-info` to enrich the node for peers.
+A Go service that reports this machine's GPUs, CPU, and physical memory through
+`/v1/node-info` and private broker/worker IPC. The broker registers its `ni` port
+with the scanner's local service registry.
 
 ## Communication
 
 Two surfaces:
 
-- **HTTP(S)** — serves the node inventory at `/v1/node-info`. Plaintext HTTP on `:14318` by default; optional HTTPS (with optional mTLS) on `:14319` when a cert/key pair is supplied.
-- **stdio JSON-RPC 2.0** — newline-delimited, used for lifecycle/control (`log/set-level`, `nodeinfo:set-cluster-identity`) and shutdown via stdin EOF. The service is normally launched as a subprocess by the broker.
+- **HTTP(S)** — serves inventory at `/v1/node-info`. With `--cluster-dir`, public HTTP and pinned mTLS share `:14318`. Without it, the default is public HTTP on `:14318`; operator-supplied certificates enable a separate HTTPS listener on `:14319`, with optional CA-based client authentication.
+- **stdio JSON-RPC 2.0** — newline-delimited, used for local inventory snapshots, registry metadata, lifecycle/control, and shutdown via stdin EOF. The service is normally launched as a subprocess by the broker.
 
-It does **not** advertise itself over mDNS. Discovery is centralized in the `nvpair-node-scanner` daemon: the broker registers this service's `ni` port with the daemon, which carries it on the node's one `_nvpair-node` record and fetches `/v1/node-info` over plain HTTP to enrich each node.
+The scanner advertises `ni` in the node's `_nvpair-node` record. Remote services
+read authenticated inventory over pinned mTLS; the owned local scanner receives
+private IPC snapshots. Scanner and manual-node workers collect public HTTP
+previews for eligible unverified records. Desktop and TUI receive hardware
+through broker snapshots and pushes. Public HTTP serves previews in every
+membership state.
+
+### Private inventory IPC
+
+`nodeinfo:info-updated {info, capturedAt}` publishes the hardware response at startup and
+every two seconds over stdout. The broker relays it as
+`discovery:local-node-info {info, capturedAt}` to its owned scanner for local inventory and
+scheduling. These owned local measurements work in every membership state.
+Scanner emits full local hardware back to the broker for client snapshots and
+live updates as well as compact scheduling measurements.
+`capturedAt` is Unix milliseconds on the shared local host clock, recorded before
+building or writing each private frame. Broker and scanner add elapsed delivery
+time to `info.msSince`; broker forwarding and replay also include cache and queue
+time. Invalid samples remain invalid, and a missing or future capture time makes
+GPU telemetry unavailable. Display receipt time `info.observedAt` stays separate.
+
+`nodeinfo:set-peer-metadata {hostUuid, clusterUuid, peer}` accepts the local
+scanner registry snapshot over stdin, with `{ok:true}` for an id-bearing request.
+`peer` contains `{name, addresses, services}`; `services` maps service keys to
+ports. A mismatched host identity or malformed payload returns invalid params
+(`-32602`). Each accepted snapshot replaces the previous one completely, so a
+removed service or address is cleared. An empty `clusterUuid` clears the
+membership claim in this snapshot; with `--cluster-dir`, actual membership still
+comes from the trust store. The broker refreshes this metadata on local registry
+changes and resends it after node-info restarts. Metadata is served only by the
+peer node inventory handler; it is not added to public HTTP or local hardware
+snapshots.
+
+Without `--cluster-dir`, `nodeinfo:set-cluster-identity {clusterUuid}` updates
+the public membership field. With a cluster directory, live trust-store state
+supplies that field instead. `log/set-level` is also accepted.
 
 ## CLI Flags
 
 | Flag | Default | Description |
 |---|---|---|
-| `--port <n>` | `14318` | HTTP port to listen on |
+| `--port <n>` | `14318` | Primary port: public HTTP and, with `--cluster-dir`, pinned mTLS for peer node inventory |
 | `--tls-port <n>` | `14319` | HTTPS port (only used when `--cert` and `--key` are set) |
 | `--cert <path>` | _(none)_ | TLS server certificate (PEM); enables HTTPS when set together with `--key` |
 | `--key <path>` | _(none)_ | TLS server private key (PEM); enables HTTPS when set together with `--cert` |
-| `--client-ca <path>` | _(none)_ | PEM bundle of CAs trusted to sign client certificates; enables mTLS when set |
-| `--accept-http` | `false` | Keep the plaintext HTTP listener alive even when TLS is enabled (default: HTTPS-only once `--cert` is set) |
-| `--cluster-dir <path>` | _(none)_ | Cluster config dir (`node.crt`/`node.key` + `trusted/`); when set, the primary port carries one cluster-gated listener. While this node is a cluster member, `/v1/node-info` is served **only** over cluster-scoped pin-based mTLS, to pinned cluster peers — or this node itself via self-trust — and a plaintext caller is refused with `403`; while it is not a member the plaintext inventory is served as usual. Membership is re-read per request. Takes precedence over the `--cert` path |
+| `--client-ca <path>` | _(none)_ | PEM bundle of CAs trusted to sign client certificates for operator-configured HTTPS; requires `--cert` and `--key` |
+| `--accept-http` | `false` | Keep plaintext HTTP alongside operator-configured HTTPS. With `--cluster-dir`, public HTTP is always available |
+| `--cluster-dir <path>` | _(none)_ | Cluster config dir (`node.crt`/`node.key` + `trusted/`). The primary port serves public HTTP hardware displays alongside peer node inventory over pinned mTLS. Public HTTP stays available while clustered. Peer node inventory reads require live membership and matching local registry metadata. Takes precedence over the operator TLS flags |
 | `--version` | | Print version and exit |
 
 `--log-level` is also accepted (registered by `nvpair-shared/applog`).
@@ -39,9 +76,17 @@ The cert flags follow a bring-your-own contract, validated at startup:
 - `--client-ca` requires `--cert` and `--key`. When set, the server requires and verifies a client certificate (`RequireAndVerifyClientCert`); connections without a trusted client cert are dropped at handshake time.
 - TLS minimum version is pinned to TLS 1.2.
 
-When TLS is enabled, the HTTP listener is dropped unless `--accept-http` is passed. Both listeners share the same handler, but bind separate ports so clients can migrate independently.
+With operator-supplied `--cert`/`--key` and no `--cluster-dir`, the HTTP listener
+is dropped unless `--accept-http` is passed. Both listeners share the public
+inventory handler on separate ports.
 
-`--cluster-dir` replaces both with a single cluster-gated listener on the primary port (see the flag table): one bound port, both personalities, and the choice between them follows live cluster membership rather than being fixed when the listener was bound.
+`--cluster-dir` replaces both with one split listener on the primary port. Its
+public HTTP handler is independent of membership. Its mTLS handler verifies the
+client's exact current pin on every request, including reused connections. A
+retained keypair after departure does not keep peer node inventory available.
+Operator certificates or CA settings cannot replace those cluster pin checks.
+Without a cluster directory, the operator HTTPS listener serves the public
+inventory shape and omits peer registry metadata.
 
 ## HTTP API
 
@@ -97,18 +142,34 @@ Field notes:
 
 - Dynamic fields (`vram_used_bytes`, `utilization_percent`, `cpu.utilization_percent`, `memory.used_bytes`) are populated by the Windows, Linux, and macOS per-tick stats collectors.
 - `telemetryValid` and `msSince` describe the node-wide GPU utilization snapshot. `telemetryValid` is `true` after the collector has produced a usable GPU sample; `msSince` is that sample's age in milliseconds at response time. A failed collection retains the last usable sample and lets its age increase. Before the first usable sample, and on platforms without dynamic GPU telemetry, the response reports `telemetryValid:false` and `msSince:0`; consumers must ignore the age while validity is false.
-- `clusterUuid` is the cluster principal this node currently holds. It has three distinct states on the wire: **absent** means unknown, **present and empty** means this node belongs to no cluster, and a value is that principal. A consumer must not read absent as unclustered — that is how a node too old to report the field answers, and also how this node answers before its parent has told it anything, so acting on it would clear a correct annotation elsewhere in the fleet.
-- Under the broker, `clusterUuid` is pushed in over stdin (`nodeinfo:set-cluster-identity`) because node-info is spawned with no cluster dir and so cannot read membership itself; the field stays absent until the first push arrives. Standalone with `--cluster-dir`, it reads membership from the trust store per request instead and is therefore always known. The two sources are mutually exclusive by deployment, not a fallback chain.
-- `clusterUuid` exists so a peer can learn this node's membership without its mDNS record. Membership otherwise travels only as the `cluster-uuid=` TXT key, which a consumer reads once per record *change*; a consumer that misses that change keeps the previous value indefinitely, and one still holding a departed node's principal will suppress the invite that would bring it back.
+- `clusterUuid` has three wire states: **absent** means unknown, **present and empty** claims unclustered, and a nonempty value claims that node principal. Public preview collectors strip this field before forwarding display hardware.
+- With `--cluster-dir`, including under the broker, `clusterUuid` comes from live trust-store membership. Without a cluster directory, a parent may push it over stdin using `nodeinfo:set-cluster-identity`; the field stays absent until that first push. These are separate deployment modes.
+- `clusterUuid` is an identity claim. Public HTTP cannot establish membership or change a verified node's identity; service consumers require the protected response and a matching exact certificate pin.
 - `kind` is absent for a GPU, `"npu"` for a dedicated inference accelerator (an Edge TPU / NPU). Both are listed in the same `GPUs` inventory so every client shows them, and none of them can run the engines PAIR schedules — so consumers derive a node's GPU pressure with `noderec.MaxGPUUtilization`, which counts **only** rows with an empty `kind`, and no such row contributes to `telemetryValid` / `msSince`. The rule is "GPUs only" rather than a list of the kinds that existed when it was written, so a kind added later is skipped without anyone having to remember.
 - `temperature_celsius` is a device's thermal readout in whole degrees: on a GPU row from `nvidia-smi` (`temperature.gpu`, Linux and Windows; joined to the adapter by PCI address on Windows), on an accelerator row from its driver, and on `cpu` the package temperature from Linux hwmon (`coretemp` "Package id 0" / `k10temp` Tctl, else the `x86_pkg_temp` thermal zone). On Windows the package sensor is a ring-0 register, so the reading comes from the elevated `nvpair-sensors` service over `\\.\pipe\nvpair-sensors` (see `../nvpair-sensors/README.md`); a host without that service, without PawnIO, or with a stale report omits it. Every temperature field is omitted wherever it cannot be read.
 - `power_watts` is what a device is drawing in whole watts, published only where the hardware meters itself: an NVIDIA GPU (`nvidia-smi`'s `power.draw`, Linux and Windows), an AMD discrete GPU (the amdgpu hwmon's `PPT` input), and on `cpu` the package power — derived from the processor's energy counter, or on a Linux AMD APU host from that APU's `PPT` input, which meters the whole socket. Every other row has no meter and carries no such field — see **Power draw** below for the full table and for why a Linux host normally reports no `cpu.power_watts`.
-- All dynamic fields and the `cpu` / `memory` objects use `omitempty`: a value the service couldn't read is dropped from the JSON entirely rather than reported as a misleading literal zero. A genuinely idle CPU renders the same as "unknown" — that ambiguity is intentional and benign.
+- Dynamic scalar fields and the `cpu` / `memory` objects use `omitempty`. An absent object means its measurements are unavailable. Scalar zero values are also omitted, so a consumer cannot distinguish zero usage from an unavailable scalar measurement. GPU utilization has separate validity and sample-age fields; these do not describe CPU or system-memory freshness.
 - `utilization_unavailable` is `true` on a device row that has **no busy counter** this service can read, and absent everywhere else. It exists because `utilization_percent` is `omitempty`: a measured idle `0` is absent on the wire too, so the absence alone cannot tell "idle" from "cannot tell", and a client that renders both as "0 %" claims an idle device nobody measured. Set on a Hailo module for which neither the inference process's activity file nor the `nvpair-sensors` I/O-activity estimate gives a current figure (HailoRT has no busy counter on Windows; see [Utilization from the activity file](#utilization-from-the-activity-file) and [Utilization from the I/O-activity estimate](#utilization-from-the-io-activity-estimate)), on a Linux Intel GPU whose driver publishes no idle-residency counter and, until its second sample, on one that does (i915/xe keep their engine-busy counters in a root-gated PMU; the figure is derived from RC6 / GT idle residency instead, see [Linux Intel (i915 / xe sysfs)](#linux-intel-i915--xe-sysfs)), and on a Mali GPU or RKNPU row whose sampler has not read its counter — before the first read, or after three consecutive failed reads, rather than freezing the last value. A client must show such a row's usage as unknown; a row without the flag keeps its historical meaning, so an idle GPU on a node that predates the field still reads 0 %.
 - `inference_ready` is `false` on a device no engine PAIR runs can use — an Arm Mali GPU, an RKNPU, a Google Coral Edge TPU, an Axera AX650N card, a Hailo module, a Linux Intel integrated GPU — and absent on every other row, which makes no claim either way. It travels per row rather than as a node-level id list because clients re-sort the rows and build their own ids. The desktop derives the node's inference-ready list from it, so a board whose only devices are a Mali GPU and an NPU shows its CPU and RAM instead of two idle GPU rings.
 - `memory.total_bytes` and `memory.used_bytes` are on **one base**: the memory the operating system manages, read from the same source the used figure is — `/proc/meminfo` `MemTotal` on Linux (used = `MemTotal - MemAvailable`), `GlobalMemoryStatusEx` `TotalPhys` on Windows (used = `TotalPhys - AvailPhys`), gopsutil's Mach readers on macOS. The Linux Intel, Mali, RKNPU and NVIDIA UMA rows use this same total as their `vram_bytes` ceiling; a Windows integrated GPU does not (see `memory_pool` below), because this base excludes the firmware-reserved memory an APU's graphics carve-out lives in. Installed DIMM capacity is not used: on Windows it counts hardware-reserved memory that can never appear as used, and on Linux it is not readable unprivileged. The Linux total used to be the count of online memory blocks times the block size, which counts the blocks around the PCI hole and at the top of RAM in full: a 64 GiB desktop with 2 GiB blocks published 66 GiB against a `MemTotal` of 62.7 GiB, and RAM % read two points low.
 - `vram_bytes` is reported through DXGI on Windows, `nvidia-smi` on Linux, and IORegistry on macOS. On a unified-memory NVIDIA GPU such as DGX Spark, Linux uses total physical system memory for `vram_bytes` and the independently sampled system-memory usage for `vram_used_bytes`. On Apple Silicon, `vram_bytes` is total physical unified memory and `vram_used_bytes` is the GPU driver's mapped allocation (`Alloc system memory`), not whole-system RAM usage or the momentarily active subset.
 - `memory_pool` is absent on a device with memory of its own and `"unified"` on one whose `vram_bytes` is a pool it shares with the host. A client must not label a unified capacity "VRAM", and must not assume such a row reports usage — see **Unified memory rows** below. On Windows an Intel or AMD integrated adapter is classified by the same PCI id table the Linux inventory uses (`nvpair-shared/gpunames`), and an id the table does not list by DXCore's `IsIntegrated` adapter property; such a row's `vram_bytes` is DXGI's `DedicatedVideoMemory + SharedSystemMemory` and its `vram_used_bytes` is PDH's `Dedicated Usage + Shared Usage` — the Windows counterpart of amdgpu's VRAM + GTT on Linux. The dedicated half alone is only the firmware's stolen aperture (128 MB on a UHD 630) or an APU's carve-out, and the host memory total would lose that carve-out (it excludes firmware-reserved memory), so neither is used as the ceiling. Without a `Shared Usage` sample the row publishes no used figure rather than the dedicated half alone. A startup row the OS could not classify takes the integrated classification from a later re-detection; a later pass that cannot say does not undo it.
+
+### Peer node inventory on the same port
+
+With `--cluster-dir`, pinned peers read the same route over mTLS. The response
+adds `peer: {name, addresses, services}` from the owned scanner registry, where
+`services` maps service keys to ports. Some of these details are also advertised
+over mDNS; mTLS supplies an authenticated registry snapshot.
+`hostUuid`, `clusterUuid`, and registry identity must agree with this node's
+current certificate identity. The handler returns `503` until matching metadata,
+a name, addresses, and the `ni` service registration are available.
+
+The serving node must still be a member, and the client's presented certificate
+must match its exact current pin. Revoked or replaced pins return `403`, including
+on reused TLS connections and when trust changes during response collection.
+Departure disables peer node inventory even if the keypair remains.
+Public HTTP serves hardware previews and omits `peer` in every membership state.
 
 ## Unified memory rows
 
@@ -142,16 +203,19 @@ The one exception is an AMD APU. Its amdgpu hwmon `PPT` input is world-readable 
 
 This is a documented limit, not a gap to route around. Making it readable would take a setuid helper, a second elevated service, or a boot-time `chmod` of a file the kernel deliberately locked, and a single wattage figure does not justify any of them — the Windows reading exists because an elevated helper *already had to exist* for the package temperature, not because power was worth elevating for.
 
-
 ## Discovery
 
-The service no longer advertises itself over mDNS. Its parent (the broker) registers the `ni` port with the `nvpair-node-scanner` discovery daemon, which carries it on this node's single `_nvpair-node` record; a peer's daemon then fetches `/v1/node-info` over plain HTTP to enrich the node. Transport is derived from the shared per-service policy (`nvpair-shared/noderec`): node-info is served plain on the broker path. The standalone BYO-TLS / `--cluster-dir` mTLS serving above is retained for running node-info on its own, but is unused under the broker.
+The broker registers the `ni` port with scanner, which carries it on this host's
+single `_nvpair-node` record. The broker supplies the cluster directory so this
+port supports both public display HTTP and peer node inventory over pinned
+mTLS. Local service measurements continue to use the owned worker's private IPC
+snapshots.
 
 ## Platform Notes
 
 - **Windows** (first-class): GPU inventory comes from DXGI (vendor-agnostic, includes VRAM). Dynamic CPU / VRAM-used / utilization / memory-used numbers come from a persistent PDH query plus `GlobalMemoryStatusEx`. GPU temperature, power draw and NVML utilization (merged with PDH's by taking the higher) come from `nvidia-smi` on a 2 s poller, joined to each DXGI adapter through the display driver's PCI address (`D3DKMTQueryAdapterInfo` / `KMTQAITYPE_ADAPTERADDRESS`), so two identical cards never swap readings; a host without `nvidia-smi` reports none. The CPU package temperature is polled every 5 s from the `nvpair-sensors` service's named pipe (`nvpair-shared/hostsensors`): the sensor is a model-specific register that only the elevated helper can read through PawnIO. A report older than 30 s is dropped, an absent helper is retried every 30 s, and in both cases `cpu.temperature_celsius` is omitted.
 - **Linux** (first-class): NVIDIA GPU inventory, dedicated VRAM usage, utilization and temperature come from `nvidia-smi`; CPU and system-memory usage come from `/proc`, the CPU package temperature from hwmon (`coretemp` / `k10temp` / `zenpower` / `cpu_thermal`, else the `x86_pkg_temp` thermal zone). NVIDIA unified-memory GPUs use the `/proc/meminfo` system-memory snapshot even when dynamic `nvidia-smi` collection is unavailable — they are the one row class where that substitution is correct, and no other detector makes it (see [Unified memory rows](#unified-memory-rows)). AMD adapters are read from amdgpu's sysfs nodes (see [Linux AMD (amdgpu sysfs)](#linux-amd-amdgpu-sysfs) below) with full capacity, usage, utilization and temperature, and Intel adapters from i915/xe's sysfs nodes (see [Linux Intel (i915 / xe sysfs)](#linux-intel-i915--xe-sysfs) below) with a name, a shared-pool capacity and a utilization estimate derived from the RC6 idle residency counter, but deliberately no memory usage and no iGPU temperature. Every vendor detector runs and their rows are concatenated in the order NVIDIA → Rockchip → AMD → Intel, so a host with a discrete card and an integrated one lists both; `ghw` supplies names only when no vendor detector found anything at all. Inference accelerators behind the gasket/apex driver (Google Coral Edge TPU, `/sys/class/apex/*`) are listed with `kind:"npu"`; the driver keeps no busy counter, so `utilization_percent` is the fraction of 100 ms sub-intervals in the last second in which the device's `interrupt_counts` moved (the same "percent of time working" definition as `nvidia-smi`'s `utilization.gpu`, at coarser resolution), and `temperature_celsius` comes from its `temp` attribute.
-- **macOS**: CPU and system-memory usage come from Mach through gopsutil's purego bindings. GPU identity, mapped memory, and utilization come from the built-in, unprivileged `/usr/sbin/ioreg` command's `IOAccelerator` `PerformanceStatistics`; no sudo or private framework binding is required. Apple Silicon is supported directly. Intel/AMD fields are best-effort when their drivers expose the same dedicated-memory counters. The performance keys are undocumented and may change across macOS releases; a missing or changed key leaves only that metric out and does not stop CPU or memory collection.
+- **macOS**: CPU and system-memory usage come from Mach through gopsutil's purego bindings. GPU identity, memory usage, and utilization come from the built-in, unprivileged `/usr/sbin/ioreg` command's `IOAccelerator` `PerformanceStatistics`; no sudo or private framework binding is required. Apple Silicon is supported directly. Intel/AMD fields are best-effort when their drivers expose the same dedicated-memory counters. The performance keys are undocumented and may change across macOS releases; a missing or changed key leaves only that metric out and does not stop CPU or memory collection.
 - **Other platforms**: GPU names come from `ghw`; VRAM and dynamic stats are not reported.
 
 ### Windows inventory: stale DirectX registry at boot

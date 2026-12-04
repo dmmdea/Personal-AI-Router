@@ -7,6 +7,7 @@ vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [] } }))
 vi.mock('@/electron/window', () => ({ createOverviewWindow: vi.fn() }))
 
 import { getModularBridgeState } from '@/electron/service-bridge/modular-state'
+import { announceNode, pushNodeInfo } from './helpers/node-hardware'
 import { subscribePush } from '@/electron/service-bridge/push-bus'
 import type { NodeItemMetrics } from '@/shared/types/metrics'
 import { cpuThermalSuffix, formatWatts, thermalLine } from '@/ui/utils/hardware-rows'
@@ -25,14 +26,6 @@ function gpuId(nodeUuid: string, index: number): string {
     return `${nodeUuid}:gpu:${index}`
 }
 
-function announce(state: ReturnType<typeof getModularBridgeState>, uuid: string, ip: string) {
-    state.handleNotification({
-        source: 'broker',
-        method: 'discovery:nodes-changed',
-        params: { nodes: [{ hostUuid: uuid, name: uuid, ipAddress: ip, port: 14318 }] }
-    })
-}
-
 describe('power draw', () => {
     it('carries GPU and CPU wattage into the metrics frame, and nothing for an unmetered row', () => {
         const state = getModularBridgeState()
@@ -43,8 +36,8 @@ describe('power draw', () => {
             }
         })
         try {
-            announce(state, 'uuid-power-1', '192.0.2.91')
-            state.mergeNodeInfoResponse('uuid-power-1', {
+            announceNode(state, 'uuid-power-1', '192.0.2.91')
+            pushNodeInfo(state, 'uuid-power-1', {
                 hostUuid: 'uuid-power-1',
                 GPUs: [
                     {
@@ -88,7 +81,7 @@ describe('power draw', () => {
             // A wattage that moves while nothing else does is still new
             // telemetry — otherwise a GPU ramping up would never repaint.
             const before = frames.length
-            state.mergeNodeInfoResponse('uuid-power-1', {
+            pushNodeInfo(state, 'uuid-power-1', {
                 hostUuid: 'uuid-power-1',
                 GPUs: [
                     {
@@ -124,8 +117,8 @@ describe('power draw', () => {
             }
         })
         try {
-            announce(state, 'uuid-power-2', '192.0.2.92')
-            state.mergeNodeInfoResponse('uuid-power-2', {
+            announceNode(state, 'uuid-power-2', '192.0.2.92')
+            pushNodeInfo(state, 'uuid-power-2', {
                 hostUuid: 'uuid-power-2',
                 GPUs: [{ name: 'NVIDIA A2', vram_bytes: 1000, utilization_percent: 5 }],
                 cpu: { name: 'CPU', cores: 4, utilization_percent: 1 }

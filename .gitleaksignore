@@ -1,0 +1,3 @@
+# Inspected false positives (fork-side allowlist, one fingerprint per line).
+# Upstream NVIDIA test fixture, byte-identical to tag v1.1.1: a fixed hex token the test feeds a fake model source.
+services/nvpair-engine-manager/modelsource_access_test.go:generic-api-key:134

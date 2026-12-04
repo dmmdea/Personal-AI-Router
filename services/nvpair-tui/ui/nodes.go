@@ -4,14 +4,16 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"nvpair-shared/noderec"
 	"nvpair-tui/rpc"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -88,9 +90,8 @@ type nodesView struct {
 	// invite sent by address, which has no node identity to key on — see
 	// invitedAddress.
 	invitedKey string
-	// invitedAddress is the host an invite-by-address is pending against. That
-	// path has no UUID, so the joined peer is recognised by its address instead;
-	// without it the PIN it pinned was never retired.
+	// invitedAddress is the target address, retained so a discovered row can be
+	// recognised after pairing replaces its unverified key with a host UUID.
 	invitedAddress string
 	// outboundInviteID is the invite our pending PIN belongs to. Terminal
 	// notifications carry an inviteId and the manager supports concurrent
@@ -170,7 +171,7 @@ func (v *nodesView) feedWarning() string {
 	for name := range v.feedFailures {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	// One representative reason: the failures almost always share a cause (the
 	// worker behind them is down), and repeating it per feed would push the
 	// table off a short terminal.
@@ -223,8 +224,7 @@ type nodeInviteMsg struct {
 	// inviteID identifies the session, so a later terminal notification can be
 	// matched to the PIN this result pinned.
 	inviteID string
-	// address is set when the invite went out by address rather than to a
-	// discovered node, which is how the joined peer is recognised later.
+	// address recognises the joined peer even if verification changes its row key.
 	address  string
 	pin      string
 	rejected bool
@@ -547,8 +547,8 @@ func (v *nodesView) handleInviteResult(msg nodeInviteMsg) tea.Cmd {
 		// other machine. It clears when the invite resolves.
 		//
 		// The id is recorded so a terminal notification can be matched to this
-		// session, and the address so an invite sent by address — which has no
-		// node identity — can still recognise the peer once it joins.
+		// session, and the target address recognises the peer once it joins,
+		// even if pairing changes the discovery row's key.
 		v.outboundInviteID = msg.inviteID
 		v.invitedAddress = msg.address
 		v.outboundName, v.outboundPIN = msg.name, msg.pin
@@ -595,9 +595,34 @@ func (v *nodesView) handleNotification(msg *rpc.Message) tea.Cmd {
 	switch msg.Method {
 	case "discovery:nodes-changed":
 		var nodes []availableNode
-		decodeOrLog(msg.Method, msg.Params, &nodes)
+		if !decodeOrLog(msg.Method, msg.Params, &nodes) {
+			return nil
+		}
+		receivedAt := time.Now()
+		for i := range nodes {
+			nodes[i].infoReceivedAt = receivedAt
+		}
 		v.feeds.discovered = nodes
 		v.rebuild()
+
+	case noderec.NotifyNodeInfo:
+		var value noderec.NodeInfoEvent
+		if !decodeOrLog(msg.Method, msg.Params, &value) {
+			return nil
+		}
+		for i := range v.feeds.discovered {
+			node := &v.feeds.discovered[i]
+			if node.DiscoveryRecordID != value.DiscoveryRecordID || node.IdentityVerification != value.IdentityVerification {
+				continue
+			}
+			if node.IdentityVerification != noderec.IdentityUnverified && (node.HostUUID != value.HostUUID || value.Info.HostUUID != node.HostUUID) {
+				continue
+			}
+			node.Info = &value.Info
+			node.infoReceivedAt = time.Now()
+			v.rebuild()
+			break
+		}
 
 	case "nodes:changed":
 		var r struct {
@@ -1013,12 +1038,12 @@ func (v *nodesView) inviteSelected() tea.Cmd {
 	}
 
 	params := map[string]any{"address": row.address, "nodeId": row.key}
-	name := row.name
+	name, address := row.name, row.address
 	v.invitedKey = row.key
 	v.inviteSending, v.outboundName = true, name
 	v.status.busy("inviting %s...", name)
 	return inviteNodeCmd(v.client, params, func(res inviteNodeResult, err error) tea.Msg {
-		return inviteResultMsg(name, "", res, err)
+		return inviteResultMsg(name, address, res, err)
 	})
 }
 
@@ -1086,7 +1111,7 @@ func inviteNodeCmd(client *rpc.Client, params map[string]any, finish func(res in
 }
 
 // inviteResultMsg maps a cluster:invite-node outcome onto the view message.
-// address is empty for an invite aimed at a discovered node.
+// The target address remains usable when pairing changes a discovered row's key.
 func inviteResultMsg(name, address string, res inviteNodeResult, err error) tea.Msg {
 	if err != nil {
 		return nodeInviteMsg{name: name, address: address, err: err}
@@ -1261,7 +1286,8 @@ func (v *nodesView) declineWaiting() []tea.Cmd {
 }
 
 // removeSelected drops the selected node's strongest relationship: cluster
-// membership if it is a member, otherwise the manual entry that added it.
+// membership if it is a member, along with the manual entry that added it,
+// otherwise that manual entry alone.
 func (v *nodesView) removeSelected() tea.Cmd {
 	row := v.selectedRow()
 	if row == nil {
@@ -1282,11 +1308,11 @@ func (v *nodesView) removeSelected() tea.Cmd {
 			row.name)
 		return nil
 
-	case row.manualID != "":
-		return call(v.client, "node/remove", map[string]string{"id": row.manualID},
-			func(_ *rpc.Message, err error) tea.Msg {
-				return nodeActionMsg{what: "remove manual entry " + row.name, err: err}
-			})
+	case len(row.manualIDs) > 0:
+		name, ids := row.name, row.manualIDs
+		return func() tea.Msg {
+			return nodeActionMsg{what: "remove manual entry " + name, err: forgetManualEntries(v.client, ids)}
+		}
 
 	default:
 		v.status.info("%s is only discovered - nothing to remove", row.name)
@@ -1358,17 +1384,23 @@ func (v *nodesView) handleInviteCancelled(msg inviteCancelledMsg) tea.Cmd {
 	return nil
 }
 
-// removeMember un-pairs a confirmed peer.
+// removeMember un-pairs a confirmed peer, then forgets every manual entry that
+// added it.
 //
 // Keyed by the stable nodeUuid rather than the display name: a member that
 // renamed its PC keeps its UUID, so matching on a possibly stale name would
 // silently fail. The row is looked up again by key so a list that re-sorted
 // between arming and confirming cannot redirect the removal at another node.
+//
+// The broker keeps manual entries on disk and re-adds them whenever it starts,
+// so one left behind brings the removed peer back as a manual row, here and in
+// the desktop app. They are forgotten only once the un-pairing succeeds: a peer
+// still in the cluster keeps the addresses that reach it.
 func (v *nodesView) removeMember(key string) tea.Cmd {
-	name := key
+	name, manualIDs := key, []string(nil)
 	for _, n := range v.all {
 		if n.key == key {
-			name = n.name
+			name, manualIDs = n.name, n.manualIDs
 			break
 		}
 	}
@@ -1377,8 +1409,29 @@ func (v *nodesView) removeMember(key string) tea.Cmd {
 	v.status.busy("removing %s from the cluster...", name)
 	return call(v.client, "nodes:remove", map[string]string{"nodeUuid": key},
 		func(_ *rpc.Message, err error) tea.Msg {
-			return nodeActionMsg{what: "remove " + name, err: err}
+			if err != nil {
+				return nodeActionMsg{what: "remove " + name, err: err}
+			}
+			// Still on the command's goroutine, so the follow-ups run in line.
+			if err := forgetManualEntries(v.client, manualIDs); err != nil {
+				return nodeActionMsg{what: "remove manual entry " + name, err: err}
+			}
+			return nodeActionMsg{what: "remove " + name}
 		})
+}
+
+// forgetManualEntries removes each manual entry in turn, stopping at the first
+// that fails. Each request gets its own callTimeout, as it would through call.
+func forgetManualEntries(client *rpc.Client, ids []string) error {
+	for _, id := range ids {
+		ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+		_, err := client.Call(ctx, "node/remove", map[string]string{"id": id})
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // leaveCluster unjoins this node. The cluster-manager tears down local trust and
@@ -1438,15 +1491,28 @@ func (v *nodesView) followDetail() {
 	if v.detail == nil {
 		return
 	}
+	// Keep learned handles across discovery/list ordering differences only while
+	// the manual list still contains them. A removed entry must not linger in an
+	// open detail just because discovery continues to report the same host.
+	var manualIDs []string
+	for _, id := range v.detail.node.manualIDs {
+		if slices.ContainsFunc(v.feeds.manual, func(m manualNode) bool { return m.ID == id }) {
+			manualIDs = append(manualIDs, id)
+		}
+	}
+	v.detail.node.manualIDs = manualIDs
 	for _, n := range v.all {
 		if n.key == v.detail.node.key {
+			if len(n.manualIDs) == 0 {
+				n.manualIDs = manualIDs
+			}
 			v.detail.followNode(n, true)
 			return
 		}
 	}
-	if id := v.detail.node.manualID; id != "" {
+	if ids := v.detail.node.manualIDs; len(ids) > 0 {
 		for _, n := range v.all {
-			if n.manualID == id {
+			if slices.Contains(n.manualIDs, ids[0]) {
 				v.detail.followNode(n, true)
 				return
 			}
@@ -1486,10 +1552,9 @@ func (v *nodesView) retirePendingInvite() {
 		if n.membership != membershipMember {
 			continue
 		}
-		// Either identity works: a discovered node was invited by UUID, while an
-		// invite by address has none, so that peer is recognised by the address
-		// it was invited at. Without the address arm, a PIN pinned by the
-		// by-address path was never retired at all.
+		// A discovered row acquires its verified host UUID during pairing. The
+		// recorded target address recognises it after that key change, as well
+		// as a peer invited directly by address. This does not merge node rows.
 		if (v.invitedKey != "" && n.key == v.invitedKey) ||
 			(v.invitedAddress != "" && addressMatches(n, v.invitedAddress)) {
 			v.clearOutboundInvite()

@@ -39,15 +39,51 @@ func located() map[string]tailnetHint {
 	return map[string]tailnetHint{uuidMember: {uuid: uuidMember, ip: overlayIP, hostName: "memberhost-ts"}}
 }
 
+// recordKey is the key a heard record sits under in a scan's results. The
+// scanner keys its browser by discovery record id, not by uuid, so the tests
+// never look a member up by uuid.
+const recordKey = "record-id-of-the-heard-record"
+
+// recordsFor returns every record in a scan's results whose TXT names uuid,
+// which is how the merge itself recognises a member.
+func recordsFor(out map[string]RawNode, uuid string) []RawNode {
+	var got []RawNode
+	for _, n := range out {
+		if UUIDFromTXT(n.TXT) == uuid {
+			got = append(got, n)
+		}
+	}
+	return got
+}
+
+// memberRecord returns the one record the scan holds for the member, failing if
+// there are none or several (a second candidate would be a second peer).
+func memberRecord(t *testing.T, out map[string]RawNode) RawNode {
+	t.Helper()
+	got := recordsFor(out, uuidMember)
+	if len(got) != 1 {
+		t.Fatalf("scan holds %d records for the member, want exactly 1: %+v", len(got), out)
+	}
+	return got[0]
+}
+
+// TestMergeAddsTheOverlayAddressToAHeardMember: a heard member passes through
+// exactly as it published itself. Adding the overlay address would change its
+// record id and mint a new unverified candidate; the overlay address reaches a
+// verified peer through withOverlay instead. No second, overlay-only record is
+// made for it either.
 func TestMergeAddsTheOverlayAddressToAHeardMember(t *testing.T) {
 	m := newTailnetMerge(located)
-	out := m.supplement(map[string]RawNode{uuidMember: heardRecord()})
-	got := out[uuidMember]
-	if !slices.Contains(got.Addresses, overlayIP) {
-		t.Fatalf("addresses %v lack the overlay address", got.Addresses)
+	out := m.supplement(map[string]RawNode{recordKey: heardRecord()})
+	got := memberRecord(t, out)
+	if !reflect.DeepEqual(got, heardRecord()) {
+		t.Fatalf("a heard member's record was rewritten: %+v", got)
 	}
-	if !reflect.DeepEqual(got.TXT, heardRecord().TXT) || got.ID != "MemberHost" {
-		t.Fatal("a heard member's own record was rewritten; only the address may be added")
+	if slices.Contains(got.Addresses, overlayIP) || isOverlayRecord(got) {
+		t.Fatalf("addresses %v: the overlay address leaked into a heard record", got.Addresses)
+	}
+	if len(out) != 1 {
+		t.Fatalf("scan holds %d records, want only the heard one: %+v", len(out), out)
 	}
 }
 
@@ -56,16 +92,16 @@ func TestMergeAddsTheOverlayAddressToAHeardMember(t *testing.T) {
 // once to the overlay record carrying the member's real name and ports.
 func TestMergeCarriesTheLastRecordThroughAShortSilence(t *testing.T) {
 	m := newTailnetMerge(located)
-	first := m.supplement(map[string]RawNode{uuidMember: heardRecord()})[uuidMember]
+	first := memberRecord(t, m.supplement(map[string]RawNode{recordKey: heardRecord()}))
 
 	for i := 1; i < tailnetCarryScans; i++ {
-		carried := m.supplement(map[string]RawNode{})[uuidMember]
+		carried := memberRecord(t, m.supplement(map[string]RawNode{}))
 		if !reflect.DeepEqual(carried, first) {
 			t.Fatalf("silent scan %d changed the record:\n got %+v\nwant %+v", i, carried, first)
 		}
 	}
 
-	flipped := m.supplement(map[string]RawNode{})[uuidMember]
+	flipped := memberRecord(t, m.supplement(map[string]RawNode{}))
 	if reflect.DeepEqual(flipped, first) {
 		t.Fatal("record never switched to the overlay address after a sustained silence")
 	}
@@ -96,7 +132,7 @@ func TestMergeCarriesTheLastRecordThroughAShortSilence(t *testing.T) {
 
 func TestMergeDescribesANeverHeardMemberWithTheFixedPorts(t *testing.T) {
 	m := newTailnetMerge(located)
-	got := m.supplement(map[string]RawNode{})[uuidMember]
+	got := memberRecord(t, m.supplement(map[string]RawNode{}))
 	rec := noderec.ParseTXT(got.TXT)
 	if got.ID != "memberhost-ts" {
 		t.Fatalf("named %q, want the Tailscale hostname", got.ID)
@@ -122,9 +158,9 @@ func TestMergeDescribesANeverHeardMemberWithTheFixedPorts(t *testing.T) {
 
 func TestMergeLeavesUnlocatedNodesAlone(t *testing.T) {
 	m := newTailnetMerge(func() map[string]tailnetHint { return nil })
-	in := map[string]RawNode{uuidMember: heardRecord()}
+	in := map[string]RawNode{recordKey: heardRecord()}
 	out := m.supplement(in)
-	if !reflect.DeepEqual(out[uuidMember], heardRecord()) || len(out) != 1 {
+	if !reflect.DeepEqual(out[recordKey], heardRecord()) || len(out) != 1 {
 		t.Fatalf("an unlocated member was altered: %+v", out)
 	}
 	if out := m.supplement(map[string]RawNode{}); len(out) != 0 {
@@ -134,16 +170,16 @@ func TestMergeLeavesUnlocatedNodesAlone(t *testing.T) {
 
 func TestMergeComesBackHomeToTheHeardRecord(t *testing.T) {
 	m := newTailnetMerge(located)
-	m.supplement(map[string]RawNode{uuidMember: heardRecord()})
+	m.supplement(map[string]RawNode{recordKey: heardRecord()})
 	for i := 0; i < tailnetCarryScans; i++ {
 		m.supplement(map[string]RawNode{})
 	}
-	back := m.supplement(map[string]RawNode{uuidMember: heardRecord()})[uuidMember]
+	back := memberRecord(t, m.supplement(map[string]RawNode{recordKey: heardRecord()}))
 	if !reflect.DeepEqual(back.TXT, heardRecord().TXT) || !slices.Contains(back.Addresses, "192.168.1.20") {
 		t.Fatalf("back home the record is %+v, want the heard one", back)
 	}
 	// And a later silence starts counting from zero again.
-	if again := m.supplement(map[string]RawNode{})[uuidMember]; !reflect.DeepEqual(again, back) {
+	if again := memberRecord(t, m.supplement(map[string]RawNode{})); !reflect.DeepEqual(again, back) {
 		t.Fatal("the first silent scan after coming home flipped the record immediately")
 	}
 }
@@ -155,10 +191,10 @@ func TestMergeComesBackHomeToTheHeardRecord(t *testing.T) {
 func TestMergeResumesTheOverlayRecordAfterAMissedProof(t *testing.T) {
 	hints := located()
 	m := newTailnetMerge(func() map[string]tailnetHint { return hints })
-	m.supplement(map[string]RawNode{uuidMember: heardRecord()})
+	m.supplement(map[string]RawNode{recordKey: heardRecord()})
 	var away RawNode
 	for i := 0; i < tailnetCarryScans; i++ {
-		away = m.supplement(map[string]RawNode{})[uuidMember]
+		away = memberRecord(t, m.supplement(map[string]RawNode{}))
 	}
 	if noderec.ParseTXT(away.TXT).IP != overlayIP {
 		t.Fatal("precondition: member not on its overlay record")
@@ -169,7 +205,7 @@ func TestMergeResumesTheOverlayRecordAfterAMissedProof(t *testing.T) {
 		t.Fatalf("an unlocated, unheard member was supplied: %+v", out)
 	}
 	hints = located()
-	if back := m.supplement(map[string]RawNode{})[uuidMember]; !reflect.DeepEqual(back, away) {
+	if back := memberRecord(t, m.supplement(map[string]RawNode{})); !reflect.DeepEqual(back, away) {
 		t.Fatalf("after a missed proof the member came back as %+v, want its overlay record", back)
 	}
 }
@@ -205,17 +241,5 @@ func TestTailnetCandidatesWithoutOverlayIsUnchanged(t *testing.T) {
 	addrs := []string{"192.168.1.20"}
 	if got, want := tailnetCandidates(txt, addrs, nil), netpick.Candidates(txt, addrs); !reflect.DeepEqual(got, want) {
 		t.Fatalf("candidates %v, want netpick's %v", got, want)
-	}
-}
-
-func TestToDirectoryNodeKeepsTheOverlayInsideTheCap(t *testing.T) {
-	raw := withAddress(heardRecord(), overlayIP)
-	node, ok := toDirectoryNode(raw, true, overlayIP)
-	if !ok {
-		t.Fatal("record rejected")
-	}
-	want := []string{"192.168.1.20", "172.17.5.1", overlayIP}
-	if node.IP != "192.168.1.20" || !reflect.DeepEqual(node.IPs, want) {
-		t.Fatalf("directory node ip=%q ips=%v, want ips %v (own order kept, overlay last)", node.IP, node.IPs, want)
 	}
 }

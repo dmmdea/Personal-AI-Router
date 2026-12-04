@@ -66,10 +66,10 @@ func TestLiveIntelNodeInfo(t *testing.T) {
 	var live struct {
 		GPUs []map[string]any `json:"GPUs"`
 	}
-	if err := json.Unmarshal(liveBody, &live); err != nil {
+	if err := json.Unmarshal(wireBytes(liveBody), &live); err != nil {
 		t.Fatalf("unmarshal live response: %v", err)
 	}
-	t.Logf("live response GPUs: %s", liveBody)
+	t.Logf("live response GPUs: %s", wireBytes(liveBody))
 	var sawIntel bool
 	for _, row := range live.GPUs {
 		name, _ := row["name"].(string)
@@ -128,9 +128,9 @@ func TestLiveIntelNodeInfo(t *testing.T) {
 
 	// And the same thing through the wire contract a client reads.
 	body := buildResponse(gpus, nil, 0, statsSnapshot{}, "live-test", nil)
-	t.Logf("response: %s", body)
+	t.Logf("response: %s", wireBytes(body))
 	var resp NodeInfoResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
+	if err := json.Unmarshal(wireBytes(body), &resp); err != nil {
 		t.Fatalf("unmarshal response: %v", err)
 	}
 	if len(resp.GPUs) != len(gpus) {
