@@ -213,7 +213,7 @@ func TestBroker_BridgesManualNodeUnderLearnedUUID(t *testing.T) {
 
 	waitForMethod(t, msgs, "app:ready", 10*time.Second)
 
-	const nodeName = "xproc-manual-learned-uuid"
+	const nodeName = "609bf71e-18f0-4444-86d7-c0928255ed32"
 	addReq := fmt.Sprintf(`{"jsonrpc":"2.0","id":940,"method":"node/add","params":{"address":"127.0.0.1","name":%q,"tls_port":%d}}`, nodeName, nodeInfoPort) + "\n"
 	_, err := stdin.Write([]byte(addReq))
 	require.NoError(t, err, "write node/add")
@@ -293,34 +293,39 @@ func TestBroker_BridgesManualNodeIntoLMStudioProxy(t *testing.T) {
 // reflected in the next errors:update — the same as a supervised worker
 // emitting one on its stdout.
 func TestBroker_AcceptsClientErrorsReport(t *testing.T) {
-	if portBusy(14319) {
-		t.Skip("nvpair-errors --peer-sync port 14319 already in use; skipping")
-	}
-
 	stdin, msgs, _, cleanup := startBrokerWith(t, "--errors-path", errorsBin)
 	t.Cleanup(cleanup)
 
 	waitForMethod(t, msgs, "app:ready", 10*time.Second)
 
 	const id = "client:leg-b-notif"
-	report := fmt.Sprintf(`{"jsonrpc":"2.0","method":"errors:report","params":{"id":%q,"message":"client-synthesized","severity":"error"}}`, id) + "\n"
+	report := fmt.Sprintf(`{"jsonrpc":"2.0","method":"errors:report","params":{"id":%q,"message":"client-synthesized","severity":"error","operation":"update","retryAt":1893456000000}}`, id) + "\n"
 	_, err := stdin.Write([]byte(report))
 	require.NoError(t, err, "write errors:report notification")
 
 	// The broker forwards it into nvpair-errors, which stores it and pushes an
 	// errors:update the broker relays back unconditionally.
 	waitForErrorsUpdateContaining(t, msgs, id, 10*time.Second)
-	t.Logf("client errors:report %q reflected in errors:update", id)
+	reply := callRPC(t, stdin, msgs, "errors:get-initial", nil, 10*time.Second)
+	require.Nil(t, reply.Error)
+	var entries []struct {
+		ID      string `json:"id"`
+		RetryAt int64  `json:"retryAt"`
+	}
+	require.NoError(t, json.Unmarshal(reply.Result, &entries))
+	for _, entry := range entries {
+		if entry.ID == id {
+			assert.Equal(t, int64(1893456000000), entry.RetryAt)
+			return
+		}
+	}
+	t.Fatalf("error snapshot is missing %q", id)
 }
 
 // TestBrokerAcceptsClientErrorsReportRequest covers the request form of
 // leg B: an id-bearing errors:report is acked with a null result and also
 // reflected in errors:update.
 func TestBroker_AcceptsClientErrorsReportRequest(t *testing.T) {
-	if portBusy(14319) {
-		t.Skip("nvpair-errors --peer-sync port 14319 already in use; skipping")
-	}
-
 	stdin, msgs, _, cleanup := startBrokerWith(t, "--errors-path", errorsBin)
 	t.Cleanup(cleanup)
 

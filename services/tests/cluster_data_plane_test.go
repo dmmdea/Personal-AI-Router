@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Cross-process gate for the inter-node cluster data plane: nvpair-errors
-// (:14319) and nvpair-workload-manager (:14320) are cluster mTLS,
-// unconditionally. A host that is not a pinned member of this node's cluster must
+// (the block's er port) and nvpair-workload-manager (the block's wl port) are
+// cluster mTLS, unconditionally. A host that is not a pinned member of this
+// node's cluster must
 // not be able to read or inject error or workload state, and that must hold both
 // when this node belongs to no cluster and when it belongs to one.
 //
@@ -35,13 +36,15 @@ import (
 	"nvpair-shared/jsonrpc"
 	"nvpair-shared/netpick"
 	"nvpair-shared/noderec"
-
-	"github.com/grandcat/zeroconf"
 )
 
-const (
-	workloadEventsURL = "127.0.0.1:14320/v1/workloads/events"
-	errorsSyncURL     = "127.0.0.1:14319/v1/errors"
+// The block's wl and er endpoints for this run, set by TestMain from the
+// allocated port block (#226) — never the canonical ports. They start empty so
+// any use before TestMain's assignment fails as an invalid address instead of
+// silently dialing the live PAIR's block.
+var (
+	workloadEventsURL = ""
+	errorsSyncURL     = ""
 )
 
 // interNodeCluster is a synthetic two-node cluster for the data-plane tests.
@@ -59,7 +62,7 @@ type interNodeCluster struct {
 func newInterNodeCluster(t *testing.T) *interNodeCluster {
 	t.Helper()
 	nodeDir, peerDir := t.TempDir(), t.TempDir()
-	const nodeUUID, peerUUID = "data-plane-node", "data-plane-peer"
+	const nodeUUID, peerUUID = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002"
 	nodeCert := mintClusterIdentity(t, nodeDir, nodeUUID)
 	peerCert := mintClusterIdentity(t, peerDir, peerUUID)
 	writePin(t, nodeDir, peerUUID, peerCert) // the node under test trusts the peer
@@ -86,10 +89,11 @@ func (c *interNodeCluster) clientAsPeer(t *testing.T) *http.Client {
 // authenticate its inventory before workload-manager may use it as a peer, so
 // the host UUID, cluster principal, and certificate identity must agree.
 //
-// It returns received frames and an idempotent stop function for node-loss
-// tests. Cleanup also stops the peer. Its name and pinned UUID keep its record
-// distinct from the node under test's own.
-func (c *interNodeCluster) startStubClusterPeer(t *testing.T, instance string) (<-chan jsonrpc.Message, func()) {
+// It returns received frames and a once-only stop function for node-loss
+// tests, which reports whether the advertisement finished unregistering (see
+// registerTestAdvertisement). Cleanup also stops the peer. Its name and pinned
+// UUID keep its record distinct from the node under test's own.
+func (c *interNodeCluster) startStubClusterPeer(t *testing.T, instance string) (<-chan jsonrpc.Message, func() bool) {
 	t.Helper()
 	addresses := netpick.LocalCandidates(netpick.Evidence{})
 	require.NotEmpty(t, addresses, "stub peer needs a non-loopback address for discovery")
@@ -147,16 +151,17 @@ func (c *interNodeCluster) startStubClusterPeer(t *testing.T, instance string) (
 	txt := []string{"v=1", "uuid=" + c.peerUUID, "ip=" + addresses[0], "ips=" + strings.Join(addresses, ","),
 		fmt.Sprintf("ni=%d", port), fmt.Sprintf("wl=%d", port),
 		clustertrust.ClusterUUIDTXTKey + "=" + c.peerUUID}
-	adv, err := zeroconf.Register(instance, nodeRecordService, testDomain, port, txt, nil)
-	require.NoError(t, err, "register stub peer")
-	stop := sync.OnceFunc(func() {
-		adv.Shutdown()
+	unregister := registerTestAdvertisement(t, instance, nodeRecordService, testHostFive, port, txt)
+	stop := sync.OnceValue(func() bool {
+		unregistered := unregister()
 		if err := srv.Close(); err != nil {
 			t.Errorf("close stub peer: %v", err)
 		}
+		return unregistered
 	})
-	t.Cleanup(stop)
-	t.Logf("stub cluster peer advertising %s (ni=%d, wl=%d, cluster-uuid=%s)", nodeRecordService, port, port, c.peerUUID)
+	t.Cleanup(func() { stop() })
+	t.Logf("stub cluster peer advertising %s (ni=%d, wl=%d, cluster-uuid=%s, host=%s)",
+		nodeRecordService, port, port, c.peerUUID, testHostFive)
 	return received, stop
 }
 
@@ -201,7 +206,7 @@ func assertPlaintextRefused(t *testing.T, hostPath, body string) {
 // so an accepted event can never be confused with a refused one.
 const dataPlaneWorkloadFrame = `{"jsonrpc":"2.0","method":"workload:started","params":{"workloadInfo":{"id":"intruder-wl","model":"m","engine":"ollama","state":"running","originatedFrom":"intruder-node","createdAt":1716998400000}}}`
 
-const dataPlanePeerFrame = `{"jsonrpc":"2.0","method":"workload:started","params":{"workloadInfo":{"id":"pinned-peer-wl","model":"m","engine":"ollama","state":"running","originatedFrom":"data-plane-peer","createdAt":1716998400000}}}`
+const dataPlanePeerFrame = `{"jsonrpc":"2.0","method":"workload:started","params":{"workloadInfo":{"id":"pinned-peer-wl","model":"m","engine":"ollama","state":"running","originatedFrom":"aaaaaaaa-0000-4000-8000-000000000002","createdAt":1716998400000}}}`
 
 const dataPlaneErrorsEnvelope = `{"nodeId":"intruder-node","errors":[{"id":"intruder:err","nodeId":"intruder-node","severity":"error","message":"injected"}]}`
 
@@ -211,9 +216,6 @@ const dataPlaneErrorsEnvelope = `{"nodeId":"intruder-node","errors":[{"id":"intr
 // plaintext workload events from any host on the network and relayed them into its
 // catalog as though a peer had sent them.
 func TestDataPlane_RefusesNonMemberWhenUnclustered(t *testing.T) {
-	if portBusy(14319) || portBusy(14320) {
-		t.Skip("an inter-node port is already in use; skipping")
-	}
 	// startBrokerProc pins an EMPTY cluster dir, so these workers are non-members.
 	_, msgs, cleanup := startBrokerProc(t,
 		"--scanner-path", scannerBin,
@@ -223,10 +225,10 @@ func TestDataPlane_RefusesNonMemberWhenUnclustered(t *testing.T) {
 	t.Cleanup(cleanup)
 	waitForMethod(t, msgs, "app:ready", 10*time.Second)
 
-	waitTCP(t, "127.0.0.1:14320", 15*time.Second)
+	waitTCP(t, blockHostPort(t, noderec.ServiceWorkload), 15*time.Second)
 	assertPlaintextRefused(t, workloadEventsURL, dataPlaneWorkloadFrame)
 
-	waitTCP(t, "127.0.0.1:14319", 15*time.Second)
+	waitTCP(t, blockHostPort(t, noderec.ServiceErrors), 15*time.Second)
 	assertPlaintextRefused(t, errorsSyncURL, dataPlaneErrorsEnvelope)
 }
 
@@ -245,9 +247,6 @@ func TestModelInventory_RefusesLANPlaintext(t *testing.T) {
 	if lanIP == "" {
 		t.Skip("no non-loopback IPv4 address available; cannot exercise the LAN path")
 	}
-	if portBusy(14322) {
-		t.Skip("engine-manager em port 14322 already in use; skipping")
-	}
 
 	// Isolate both cluster identity and engine desired state. A developer's
 	// saved enabled engine can otherwise start here and block inventory reads
@@ -257,12 +256,13 @@ func TestModelInventory_RefusesLANPlaintext(t *testing.T) {
 	)
 	t.Cleanup(cleanup)
 	waitForMethod(t, msgs, "app:ready", 15*time.Second)
-	waitTCP(t, "127.0.0.1:14322", 20*time.Second)
+	emHostPort := blockHostPort(t, noderec.ServiceEngineManager)
+	waitTCP(t, emHostPort, 20*time.Second)
 
 	client := &http.Client{Timeout: 5 * time.Second}
 
 	// Loopback: this node's own scanner path must keep working while unclustered.
-	resp, err := client.Get("http://127.0.0.1:14322/v1/models")
+	resp, err := client.Get("http://" + emHostPort + "/v1/models")
 	require.NoError(t, err, "loopback model fetch failed")
 	body, readErr := io.ReadAll(resp.Body)
 	require.NoError(t, readErr)
@@ -272,7 +272,7 @@ func TestModelInventory_RefusesLANPlaintext(t *testing.T) {
 
 	// The same request from this host's LAN address is a non-loopback caller with
 	// no cluster credentials, and must be refused.
-	lanResp, err := client.Get("http://" + net.JoinHostPort(lanIP, "14322") + "/v1/models")
+	lanResp, err := client.Get("http://" + net.JoinHostPort(lanIP, blockPortText(t, noderec.ServiceEngineManager)) + "/v1/models")
 	if err != nil {
 		t.Logf("LAN plaintext model fetch refused at the transport: %v", err)
 		return
@@ -289,9 +289,6 @@ func TestModelInventory_RefusesLANPlaintext(t *testing.T) {
 // host can complete the TLS handshake, which is what makes the per-request pin
 // gate load-bearing rather than decorative.
 func TestDataPlane_RefusesNonMemberWhenClustered(t *testing.T) {
-	if portBusy(14319) || portBusy(14320) {
-		t.Skip("an inter-node port is already in use; skipping")
-	}
 	fx := newInterNodeCluster(t)
 
 	// A stranger: it pins the node under test (so it can verify the server and
@@ -313,11 +310,11 @@ func TestDataPlane_RefusesNonMemberWhenClustered(t *testing.T) {
 	t.Cleanup(cleanup)
 	waitForMethod(t, msgs, "app:ready", 10*time.Second)
 
-	waitTCP(t, "127.0.0.1:14320", 15*time.Second)
+	waitTCP(t, blockHostPort(t, noderec.ServiceWorkload), 15*time.Second)
 	assertPlaintextRefused(t, workloadEventsURL, dataPlaneWorkloadFrame)
 	assertForbidden(t, stranger, "https://"+workloadEventsURL, dataPlaneWorkloadFrame)
 
-	waitTCP(t, "127.0.0.1:14319", 15*time.Second)
+	waitTCP(t, blockHostPort(t, noderec.ServiceErrors), 15*time.Second)
 	assertPlaintextRefused(t, errorsSyncURL, dataPlaneErrorsEnvelope)
 	assertForbidden(t, stranger, "https://"+errorsSyncURL, dataPlaneErrorsEnvelope)
 

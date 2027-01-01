@@ -21,6 +21,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"nvpair-shared/engines"
 )
 
 const (
@@ -52,6 +54,9 @@ type remoteClient struct {
 // engine back down — for a delete that means the files are gone, the engine is
 // left stopped, and the caller is told the delete failed.
 func waitsForEngineReadiness(path, engine string) bool {
+	if path == controlCheckUpdatesPath {
+		return remoteUpdateCheckTimeout(engine) > remoteResponseHeaderTimeout
+	}
 	if path == settingsPath+"apply" {
 		return true
 	}
@@ -143,6 +148,29 @@ func (c *remoteClient) getEngines(ctx context.Context) (json.RawMessage, error) 
 	return json.RawMessage(data), nil
 }
 
+func remoteUpdateCheckTimeout(engine string) time.Duration {
+	switch engine {
+	case engines.NameVLLM:
+		return vllmCheckTimeout + time.Second
+	case engines.NameLlamaCPP:
+		// The peer can be a Mac regardless of the caller's platform.
+		return remoteResponseHeaderTimeout + macLlamaBuildTimeout
+	default:
+		return remoteResponseHeaderTimeout
+	}
+}
+
+func (c *remoteClient) checkUpdates(ctx context.Context, engine string) (engineUpdateResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, remoteUpdateCheckTimeout(engine))
+	defer cancel()
+	var result engineUpdateResult
+	data, err := c.postJSON(ctx, controlCheckUpdatesPath, engine, engineUpdateRequest{Engine: engine})
+	if err == nil {
+		err = json.Unmarshal(data, &result)
+	}
+	return result, err
+}
+
 // postJSON POSTs body to a non-streaming ec endpoint and returns the raw JSON
 // response (e.g. an EngineStatus from start/stop).
 func (c *remoteClient) postJSON(ctx context.Context, path, engine string, body any) (json.RawMessage, error) {
@@ -232,7 +260,7 @@ func (c *remoteClient) stream(
 			result = f
 			haveResult = true
 		case "error":
-			return streamFrame{}, fmt.Errorf("%s", f.Message)
+			return f, fmt.Errorf("%s", f.Message)
 		}
 	}
 	if err := scanner.Err(); err != nil {

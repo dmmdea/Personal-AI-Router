@@ -275,6 +275,30 @@ first checks that `nvidia-smi` exists, that the driver supports CUDA 13 or newer
 that at least 25 GB of disk is free for the engine. Model downloads need additional space. It fails with a clear message otherwise,
 before downloading anything. The
 download is several GB, because `torch` and the CUDA libraries come with it.
+Subsequent managed vLLM checks consider newer stable releases in descending
+version order. On Linux the selected PyPI wheel must match the interpreter and
+a CUDA wheel the vendor identifies for the driver. On Apple Silicon both the
+core and Metal plugin need compatible wheels for the same release. PAIR uses
+the managed environment’s `uv` to resolve binary dependencies before offering
+an update. If the Metal plugin needs build metadata for its commit-pinned MLX
+sources, PAIR verifies the wheel pair during discovery and resolves the full set
+when the user selects Update, before stopping the current engine. The installer
+uses the selected wheel hashes and exact source commits. On Linux, changing
+the driver after discovery still permits the update if the driver supports
+the selected wheel. If the reported CUDA version is too low, PAIR withdraws the
+offer before stopping the engine and schedules a fresh check.
+When a newer release lacks compatible packages, PAIR reports the constraint
+and can offer an older compatible release.
+
+On Linux and macOS, each install attempt recreates the managed virtual
+environment with `uv venv --clear`. If a package download fails after the
+environment was created, Retry can install again without manual cleanup.
+On macOS, the core and Metal packages are resolved and installed together, so
+a Metal dependency download failure does not leave a core-only executable
+that would make Retry treat the installation as complete.
+The installer refuses a symlink at the managed virtual environment path before
+replacement, preserving files in its target.
+Downloaded models remain in their separate cache.
 Explicit downloads and loading an uncached selected model fetch weights from Hugging Face into `~/.cache/huggingface`
 (`HF_HOME`), which no removal this service performs will delete.
 
@@ -316,6 +340,10 @@ Requests (caller → service):
 | `engine:describe` | `{ engine }` | the engine's manifest |
 | `engine:status` | `{ engine, port? }` | `EngineStatus`; an error for an engine this host cannot run |
 | `engine:install` | `{ engine, start?, port?, bind? }` | `EngineStatus` (after install; also starts it if `start:true`) |
+| `engine:check-updates` | `{ engine }` | `{ updateAvailable: null }` or `{ updateAvailable: { currentVersion, latestVersion, releaseUrl, installType, downloadUrl? } }` for the local engine. `releaseUrl` links to release information. `installType` is `managed` or `external`. External offers include the vendor's `downloadUrl`. Failed release lookups return an RPC error and publish `updateCheckFailure` while retaining the last confirmed offer. A successful check clears the failure and refreshes the `update` field of `EngineStatus`, which the engine manager's own watcher keeps current about every six hours. |
+| `engine:update` | `{ engine }` | `EngineStatus` after updating the PAIR-managed installation. Preserves the prior running or stopped state. On Windows, a retained Ollama or llama.cpp process is eligible when the marked installation, listening executable, and model paths pass the same checks used for the offer. |
+| `engine:dismiss-update-notice` | `{ engine, latestVersion }` | Acknowledges the current release on this node and returns `null`. Status reports `updateNoticeDismissed` alongside the installable offer. |
+| `engine:remote-dismiss-update-notice` | `{ node, engine, latestVersion }` | Acknowledges that offer on the pinned peer. |
 | `engine:uninstall` | `{ engine }` | `EngineStatus` (after removal) |
 | `engine:uninstall-managed` | — | `{ engines: [{ engine, removed, error? }] }` — removes every engine this service installed, selected by its install marker, each through the `engine:uninstall` path. Backs "reset all data" in both clients; downloaded models are kept. Neither `removed` nor `error` means the engine was left alone as not ours |
 | `engine:start` | `{ engine, port?, bind? }` | `EngineStatus` (after readiness) |
@@ -330,6 +358,8 @@ Requests (caller → service):
 | `engine:models` | — | `{ models: [string], modelsByEngine: { <engine>: [string] }, loadedByEngine: { <engine>: [string] }, downloadedByEngine: { <engine>: [string] } }` — the flat de-duplicated union of every running engine's models, the per-engine breakdown keyed by engine name, and the per-engine set of models currently **loaded in memory** (all normalized from each engine's `list_models` / `loaded_models` action `result` spec). `modelsByEngine` carries a key for every running engine whose inventory was successfully queried, including an empty list = "running, no models available"; a missing key means not running / not queryable / invalid response. `loadedByEngine` uses the same known-empty distinction for residency and also omits engines with no loaded endpoint. For an engine with `advertised_models: "loaded"`, `modelsByEngine` holds only the served model's name, which is what a request may be routed to, and `downloadedByEngine` holds its `list_models` inventory, read whenever it is installed, running or not, so a model manager keeps its rows after an Eject. Its `loadedByEngine` names the served model by its `--model` (the `root` of vLLM's `/v1/models`), not a `--served-model-name` alias, so it matches the inventory, and is `[]` while it is stopped. A missing `downloadedByEngine` key means the inventory was not read. The `/v1/models` HTTP surface returns the same shape. |
 | `engine:remote-get-installed` | `{ node }` | `{ engines: [EngineStatus] }` fetched from the remote node over `ec` mTLS |
 | `engine:remote-install` | `{ node, engine, start? }` | `{ opId, status: EngineStatus }` after the remote install (live progress via `engine:remote-progress`) |
+| `engine:remote-check-updates` | `{ node, engine }` | The target's `engine:check-updates` result. The target identifies the installed version, applicable release, and vendor URL for an external installation. |
+| `engine:remote-update` | `{ node, engine }` | `{ opId, status: EngineStatus }` after the target applies a managed update. `engine:remote-progress` carries `op: "update"`. As with remote install, error `-32001` confirms the peer recorded its own failure. |
 | `engine:remote-pull-model` | `{ node, engine, model?, params?, opId? }` | `{ opId, result }` after the remote pull (live progress via `engine:remote-progress`). An `opId`, under the same rules as `engine:action`'s, names the pull in place of a minted one: on its `engine:remote-progress` frames, in the reply, and to the peer. Held until every `engine:remote-cancel-pull` of that download sent before it has ended, so a retry cannot reach the peer ahead of the cancel it follows and be stopped by it |
 | `engine:remote-cancel-pull` | `{ node, engine, model }` | the remote cancellation result. Held until every `engine:remote-pull-model` of that download sent before it has been accepted by the peer or has ended, so a cancel dispatched right behind a pull, or behind a duplicate of it, cannot reach the peer first |
 | `engine:remote-start` | `{ node, engine, port? }` | `EngineStatus` from the remote node (always the manifest's `runtime.bind`; no per-call bind override on the remote path) |
@@ -343,7 +373,8 @@ expires or a status check cannot complete, allowing other devices to keep their
 previous model lists. Individual model-list fetch failures can still produce a
 successful response containing results from other engines.
 
-`EngineStatus` = `{ engine, display_name, installed, running, starting?, healthy, port }`.
+`EngineStatus` = `{ engine, display_name, installed, running, starting?, healthy, port, update?, updateCheckFailure? }`.
+A failed update check keeps the last confirmed offer. `updateCheckFailure` includes a reason (`github-rate-limit` or `check-failed`), the last successful check time for this installation in this session when known, and the scheduled retry time when enabled. See [the status contract](spec.md#6-inputs-and-outputs) for field names and units.
 `starting` is true while a start launches the engine and waits for it to be
 ready, whoever began it (a Start, install-then-start, a settings restart, a
 Load, or the restore at launch); `engine:state-changed` is pushed when it
@@ -399,7 +430,7 @@ stop runs as no download yet, so that download's frames leave it out, and a
 client that names its requests can tell the cancelled download's late frames
 from its retry's, which name the same engine and model),
 `engine:remote-progress{opId, node, engine, model, op, stage, percent?, message, opIds?}`
-(relayed live progress for a remote install/pull, a pull's terminal frame
+(relayed live progress for a remote install, update, or pull, a pull's terminal frame
 included, which the initiator sends itself when the peer's stream dropped it;
 `opId` is the one the client named an `engine:remote-pull-model` with, or else
 one minted for the operation; only the last of this machine's pulls of one
@@ -444,7 +475,7 @@ The `engine:remote-*` methods are the client half of remote engine
 management: engine-manager resolves the target `node` in an `ec` peer
 directory (fed by its own `discovery:subscribe{services:[ec]}` to the broker
 relay), dials that peer's `ec` surface over pin-based cluster mTLS, and — for
-`remote-install` / `remote-pull-model` — keys the operation by an `opId`, the
+`remote-install`, `remote-update`, and `remote-pull-model` — keys the operation by an `opId`, the
 one the caller named a pull with or else one it mints, relays each streamed
 progress frame up as `engine:remote-progress`, and settles the request with the
 terminal result. Each NDJSON progress or terminal frame uses the shared
@@ -453,7 +484,7 @@ accumulated CLI output. The limit applies per frame so a long operation can
 report progress throughout its lifetime. They fail if this node isn't clustered
 or the target isn't a pinned cluster peer. See "Remote engine management" below.
 
-`engine:install`, `engine:start`, `engine:stop`, `engine:restart`,
+`engine:check-updates`, `engine:update`, `engine:install`, `engine:start`, `engine:stop`, `engine:restart`,
 `engine:set-port`, and `engine:action` run in their own goroutine on the
 service side, so the read loop never blocks and their responses arrive when
 the op finishes.
@@ -753,6 +784,10 @@ Endpoints (all under `/v1`):
 |---|---|---|
 | `GET /v1/engines` | JSON | remote `engine:get-installed` |
 | `POST /v1/engines/install` | NDJSON stream | remote install (+ optional start) with live progress |
+| `POST /v1/engines/check-updates` | JSON | accepts `{ engine }` and returns the target's `{ updateAvailable }` |
+| `POST /v1/engines/dismiss-update-notice` | JSON | accepts `{ engine, latestVersion }` from a pinned peer. Returns 204 once recorded, or 409 if the offer has changed. |
+| `GET /v1/engine-settings/events?include=update-notices` | NDJSON | includes a refresh signal on connection and after a persisted dismissal. The observer emits `engine:remote-update-notices-changed {nodeId}` so its desktop can read the owner's status. |
+| `POST /v1/engines/update` | NDJSON stream | accepts `{ engine, opId }`, applies a managed update on the target, and returns its final status |
 | `POST /v1/models/pull` | NDJSON stream | remote model pull with live progress |
 | `POST /v1/models/cancel-pull` | JSON | remote `engine:cancel-pull` |
 | `POST /v1/engines/start` | JSON | remote start → `EngineStatus` |
@@ -845,6 +880,10 @@ cluster traffic. Managed engines bind **loopback by default**, but a manifest's
 `runtime.bind` may open an inference engine to the LAN — Ollama ships
 `0.0.0.0` to serve the cluster — overridable per call via
 `engine:start {bind}`; readiness/health probes always target loopback.
+The `bind` parameter is validated before anything launches: it must be a
+well-formed IP address, and a non-loopback address is rejected with
+`-32602` (`bind must be a loopback address`) unless `engine_allow_lan_bind`
+is on. Loopback addresses pass through to the executor unchanged.
 Downloads are **HTTPS-only** (plain `http` only from loopback) and verified
 against the manifest's `sha256` when one is pinned; an unpinned fetch runs
 with a loud warning.

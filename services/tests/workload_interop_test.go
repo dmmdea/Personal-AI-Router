@@ -82,7 +82,7 @@ func startBrokerProc(t *testing.T, args ...string) (io.WriteCloser, <-chan jsonr
 // cluster that directory describes (see newInterNodeCluster).
 func startBrokerProcInCluster(t *testing.T, clusterDir string, args ...string) (io.WriteCloser, <-chan jsonrpc.Message, func()) {
 	t.Helper()
-	args = append([]string{"--cluster-dir", clusterDir}, args...)
+	args = appendPortBase(append([]string{"--cluster-dir", clusterDir}, args...), testPortBase)
 	cmd := exec.Command(brokerBin, args...)
 	cmd.Stderr = os.Stderr
 
@@ -139,9 +139,9 @@ func TestWorkloadManager_RelaysInboundPeerEventsToClients(t *testing.T) {
 	t.Log("subscribed to workloads stream")
 
 	// POST a peer workload to the manager's inter-node endpoint over cluster mTLS.
-	// The manager binds :14320 in a goroutine, so retry until it accepts.
+	// The manager binds the block's wl port in a goroutine, so retry until it accepts.
 	const peerEvent = `{"jsonrpc":"2.0","method":"workload:started","params":{"workloadInfo":{"id":"peer-wl-1","model":"llama-3-70b","engine":"trt-llm","state":"running","originatedFrom":"peer-node-A","createdAt":1716998400000,"startedAt":1716998400000,"completedAt":null,"error":null,"requesterId":null}}}`
-	postPeerEvent(t, fx.clientAsPeer(t), "https://127.0.0.1:14320/v1/workloads/events", peerEvent, 15*time.Second)
+	postPeerEvent(t, fx.clientAsPeer(t), "https://"+workloadEventsURL, peerEvent, 15*time.Second)
 	t.Log("peer workload accepted by manager")
 
 	// The manager translates the peer lifecycle event into workloads:upsert
@@ -173,7 +173,7 @@ func TestWorkloadRelay_SuppressesOutOfOrderStateUpdates(t *testing.T) {
 	require.NoError(t, json.Unmarshal(ack.Result, &sr), "subscribe ack")
 	require.True(t, sr.Subscribed, "subscribe ack")
 
-	const endpoint = "https://127.0.0.1:14320/v1/workloads/events"
+	endpoint := "https://" + workloadEventsURL
 	peer := fx.clientAsPeer(t)
 	// Same (originatedFrom, id, createdAt) — one workload, two lifecycle events,
 	// delivered terminal-first (the inversion the network can produce).
@@ -222,16 +222,19 @@ func TestWorkloadRelay_SuppressesOutOfOrderStateUpdates(t *testing.T) {
 	t.Log("reordering OK: stale running suppressed; get-initial reports failed")
 }
 
-// TestWorkloadFailedOnNodeLoss covers the node-offline cleanup: a peer's
-// running workload that the broker is tracking must transition to "failed"
-// once that peer drops out of discovery, instead of lingering as a stale "in
-// progress" line forever. The workload is marked failed, not removed — it
-// stays in the client's history. It drives the full path: a peer workload
-// POSTed to the manager's inter-node endpoint surfaces as a tracked
-// workloads:upsert; the peer's mDNS record is then withdrawn, the scanner
-// evicts it (miss threshold + liveness probe), and the broker synthesizes the
-// terminal workloads:upsert(state=failed).
+// TestWorkloadRelay_FailsActiveWorkWhenNodeDisappears covers the node-offline
+// cleanup: a peer's running workload that the broker is tracking must
+// transition to "failed" once the scanner removes that peer, instead of
+// lingering as a stale "in progress" line forever. The workload is marked
+// failed, not removed — it stays in the client's history. It drives the full
+// path: a peer workload POSTed to the manager's inter-node endpoint surfaces as
+// a tracked workloads:upsert; the peer's mDNS record is then withdrawn and its
+// server stopped, the scanner removes the peer at a failed authenticated read
+// once its discovery has expired and a minute has passed without an accepted
+// node-info response or observed inference from it, and the broker synthesizes
+// the terminal workloads:upsert(state=failed).
 func TestWorkloadRelay_FailsActiveWorkWhenNodeDisappears(t *testing.T) {
+	requireMulticastLoopback(t)
 	// The peer's mDNS instance name and its stable HostUUID differ on purpose:
 	// workloads are stamped/keyed by HostUUID, and the node-loss sweep
 	// must match on that UUID, not the display name. Keying by name would leave
@@ -268,20 +271,25 @@ func TestWorkloadRelay_FailsActiveWorkWhenNodeDisappears(t *testing.T) {
 	// tracked workloads:upsert. Stamped with the peer's HostUUID (not its
 	// name), as a real proxy does.
 	peerEvent := fmt.Sprintf(`{"jsonrpc":"2.0","method":"workload:started","params":{"workloadInfo":{"id":"wl-nodeloss-1","model":"llama-3-8b","engine":"ollama","state":"running","originatedFrom":%q,"scheduledOn":%q,"createdAt":1716998400000,"startedAt":1716998400000,"completedAt":null,"error":null,"requesterId":null}}}`, peerUUID, peerUUID)
-	postPeerEvent(t, fx.clientAsPeer(t), "https://127.0.0.1:14320/v1/workloads/events", peerEvent, 15*time.Second)
+	postPeerEvent(t, fx.clientAsPeer(t), "https://"+workloadEventsURL, peerEvent, 15*time.Second)
 
 	running := waitForWorkloadEvent(t, msgs, "workloads:upsert", "wl-nodeloss-1", 10*time.Second)
 	require.Equal(t, "running", running.WorkloadInfo.State, "initial upsert state")
 	t.Log("peer workload tracked as running")
 
-	// Pull the peer off the network. The scanner holds a node through
-	// shared/discovery's full miss threshold (12 scans at 5s, a full minute) with
-	// a failed liveness probe on every scan from ~15s in, and only then evicts it,
-	// at which point the broker marks the workload it can no longer hear about.
-	// The window is deliberately long enough to outlast a node saturated by its
-	// own inference load, so this deadline has to clear it with room for the
-	// probes and scan jitter.
-	stopPeer()
+	// Pull the peer off the network. The scanner keeps an authenticated peer
+	// until shared/discovery's full miss threshold (12 scans at 5s, a full
+	// minute) expires its discovery, and removes it at the first failed
+	// authenticated read after that once a minute has also passed in which the
+	// scanner accepted no node-info response from the peer and this node's
+	// proxies saw no inference from it. Both minutes run from the stop, so the
+	// peer goes at the first failed read after about a minute, and the broker
+	// then marks the workload it can no longer hear about. The miss threshold is
+	// deliberately long enough to outlast a node saturated by its own inference
+	// load, so this deadline has to clear it with room for the read retries and
+	// scan jitter.
+	require.True(t, stopPeer(),
+		"the peer's advertisement never finished unregistering, so grandcat may still be answering for it and the scanner may keep a peer it can still discover")
 	t.Log("peer advertisement and listener stopped; awaiting node eviction + workload failure")
 
 	failed := waitForWorkloadEvent(t, msgs, "workloads:upsert", "wl-nodeloss-1", 2*time.Minute)
@@ -295,6 +303,7 @@ func TestWorkloadRelay_FailsActiveWorkWhenNodeDisappears(t *testing.T) {
 // workload event that the broker stamps and forwards to the manager, which
 // broadcasts it to a discovered peer.
 func TestWorkloadManager_BroadcastsLocalEventsToPeers(t *testing.T) {
+	requireMulticastLoopback(t)
 	// Fake Ollama upstream the proxy forwards to (200 on any request).
 	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, copyErr := io.Copy(io.Discard, r.Body)
