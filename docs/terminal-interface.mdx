@@ -212,7 +212,7 @@ This is the easier path, because there is no address to type. Prefer it whenever
 PAIR has already discovered the machine you want.
 
 The PIN stays on screen until the pairing is answered, then tells you the outcome:
-joined, declined, or expired. A machine that is already a member, or that
+joined, declined, expired, or failed. A machine that is already a member, or that
 belongs to another cluster, cannot be invited. PAIR says so instead of sending an
 invite that would be refused.
 
@@ -228,8 +228,11 @@ network that filters multicast.
 3. Type the PIN displayed on the other machine and press `enter`.
 
 Press `d` instead to decline. After pairing, the peer's `CLUSTER` column reads
-`Member`. If the PIN was wrong, the status line says so, and you need a fresh
-invite because a PIN can only be used once.
+`Member`. After the first or second incorrect PIN, the prompt shows how many
+attempts remain. Read the same PIN from the inviting machine and enter it
+again. The third incorrect entry closes the invitation. If either machine
+runs an older version without retries, the first incorrect entry closes it.
+In either case, the inviting machine must send a new invitation once it closes.
 
 If more than one request arrives, they wait their turn and the prompt says how
 many are waiting. A machine can only be in one cluster, so after you accept one,
@@ -273,6 +276,7 @@ between with `h` / `l`:
 | Key | Action |
 | --- | --- |
 | `i` | Install |
+| `U` (Shift+U) | Apply an available managed update on the selected machine |
 | `s` | Start |
 | `x` | Stop |
 | `r` | Restart (this machine only) |
@@ -280,6 +284,19 @@ between with `h` / `l`:
 | `e` | Change the engine port |
 | `p` | Change the proxy port |
 | `a` | Edit the startup arguments |
+
+An engine row shows when an update is available. Select it to see the installed
+and available versions. For a PAIR-managed engine, press `U` to start the update
+immediately. For an externally managed engine, follow the displayed vendor link
+on the machine where the engine is installed. A paired machine checks its own
+installation and runs its own update.
+
+Each machine checks its own engines shortly after startup and about every six
+hours. A `!` in the **Installed** column marks a failed check. Select the
+engine to see the reason, the next scheduled retry, and the last successful
+check when known. Times use the terminal's local zone. A previously confirmed
+offer stays available. The warning clears after a successful check.
+Set `NVPAIR_NO_UPDATE_CHECK=1` to disable background checks.
 
 Each engine has two ports, and they are easy to confuse:
 
@@ -448,8 +465,8 @@ time you run it.
 
 Nothing is reported when the check cannot reach the network, because an
 unreachable feed is not news. To stop it checking at all, set `NVPAIR_NO_UPDATE_CHECK=1`
-before starting `nvpair`. A copy you build yourself with `go build` never
-checks. One built with `services/build.sh` or `services/build.bat` does, because
+before starting `nvpair`. A copy you build yourself with `go build` skips the
+PAIR release check. One built with `services/build.sh` or `services/build.bat` checks, because
 those scripts record the release number in it.
 
 ## Look at Errors and Logs

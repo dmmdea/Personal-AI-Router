@@ -43,6 +43,8 @@ type pairingEnvelope struct {
 	// state:"rejected" rather than state:"failed". Empty on normal messages.
 	Rejected bool   `json:"rejected,omitempty"`
 	Reason   string `json:"reason,omitempty"`
+	// Only a PIN rejection carries this field. Zero closes the invite.
+	AttemptsRemaining *int `json:"attemptsRemaining,omitempty"`
 }
 
 // runHTTP starts the inter-node listener on the configured port and blocks until
@@ -168,16 +170,11 @@ func (m *Manager) handlePairingInitial(w http.ResponseWriter, env *pairingEnvelo
 			http.Error(w, "reserve admission", http.StatusInternalServerError)
 			return
 		}
-		info, err := m.localPairingInfo(myAddr, admissionEpoch).toMap()
-		if err != nil {
-			http.Error(w, "build pairing info", http.StatusInternalServerError)
-			return
-		}
 		sess = &pairingSession{
 			inviteID:            env.InviteID,
 			role:                roleJoiner,
 			createdAt:           time.Now().UnixMilli(),
-			peer:                newPairingPeer(info),
+			peer:                eapnoob.NewPeer(eapnoob.PeerConfig{PreferDir: eapnoob.OOBServerToPeer, PeerInfo: m.localPairingInfo(myAddr, admissionEpoch)}, nil),
 			localAdmissionEpoch: admissionEpoch,
 		}
 		registered, atCapacity := m.registerJoinerSession(sess)
@@ -195,19 +192,49 @@ func (m *Manager) handlePairingInitial(w http.ResponseWriter, env *pairingEnvelo
 		return
 	}
 
-	sess.mu.Lock()
-	out, err := sess.peer.Receive(msg)
+	var completed *Invite
+	rejectReason := ""
+	// Scope the lock so a panic releases it and notifications run after unlocking.
+	out, err := func() (eapnoob.Outcome, error) {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		out, err := sess.peer.Receive(msg)
+		if err != nil {
+			m.deleteSession(env.InviteID)
+			return out, err
+		}
+		// Once the invite is published, deleting the session would strand the
+		// pending invite and member with no way to accept, decline or cancel.
+		if out.Err != nil {
+			if !sess.invitedEmitted {
+				m.deleteSession(env.InviteID)
+			}
+			return out, nil
+		}
+		if out.State == eapnoob.StateWaiting && !sess.invitedEmitted {
+			var perr error
+			completed, perr = m.prepareJoinerInitialComplete(env.InviteID, sess)
+			if perr != nil {
+				// No invite is published, so nothing would ever answer this
+				// session. Drop it and tell the inviter now rather than let it
+				// show a PIN for an invite that will never be prompted.
+				m.deleteSession(env.InviteID)
+				rejectReason = reasonInvalidPairingInfo
+				if errors.Is(perr, errNonCanonicalNodeUUID) {
+					rejectReason = reasonInvalidNodeID
+				}
+			}
+		}
+		return out, nil
+	}()
 	if err != nil {
-		m.deleteSession(env.InviteID)
-		sess.mu.Unlock()
 		http.Error(w, "eap-noob: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	var completed *Invite
-	if out.State == eapnoob.StateWaiting && !sess.invitedEmitted {
-		completed = m.prepareJoinerInitialComplete(env.InviteID, sess)
+	if rejectReason != "" {
+		respondPairingRejected(w, rejectReason)
+		return
 	}
-	sess.mu.Unlock()
 	if completed != nil {
 		m.onJoinerInitialComplete(completed, sess)
 	}
@@ -247,6 +274,12 @@ func (m *Manager) handlePairingCompletion(w http.ResponseWriter, env *pairingEnv
 		http.Error(w, "invite no longer pending", http.StatusConflict)
 		return
 	}
+	// The session exists while the inviter is still running its Initial Exchange,
+	// which drives the same server. Completion cannot start before it finishes.
+	if !sess.initialDone {
+		http.Error(w, "initial exchange not finished", http.StatusConflict)
+		return
+	}
 	if sess.peerSrcIP == "" {
 		sess.peerSrcIP = srcIP
 	}
@@ -262,6 +295,27 @@ func (m *Manager) handlePairingCompletion(w http.ResponseWriter, env *pairingEnv
 	out, err := sess.server.Receive(msg)
 	if err != nil {
 		http.Error(w, "eap-noob: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	// A locally generated error has a response to send. A peer-supplied EAP
+	// error with the same code is not evidence that we checked a PIN.
+	if len(out.Send) > 0 && out.Err != nil &&
+		(out.Err.Code == eapnoob.ErrUnrecognizedOOBMsgID || out.Err.Code == eapnoob.ErrHMACVerificationFailed) {
+		sess.incorrectPINs++
+		remaining := maxIncorrectPINs - sess.incorrectPINs
+		log.Printf("invite %s: incorrect PIN, %d attempts remaining", env.InviteID, remaining)
+		if remaining == 0 {
+			m.finishInviteReason(env.InviteID, inviteStateFailed, reasonPINAttemptsExhausted)
+			m.deleteSession(env.InviteID)
+			m.notifyOutboundInviteEndedLocked(env.InviteID, "cluster:invite-failed")
+		} else {
+			m.recordRemainingPINAttempts(env.InviteID, remaining)
+		}
+		writePairingResponse(w, pairingEnvelope{
+			Msg:               base64.StdEncoding.EncodeToString(out.Send),
+			Reason:            reasonIncorrectPIN,
+			AttemptsRemaining: &remaining,
+		})
 		return
 	}
 	if out.Done && out.Success {
@@ -334,15 +388,8 @@ func (m *Manager) handlePairingDecline(w http.ResponseWriter, env *pairingEnvelo
 	m.handlePairingTerminalSignal(env, inviteStateDeclined, "", "cluster:invite-declined", "")
 }
 
-// handlePairingFailed runs the inviter side of a joiner-signaled completion
-// failure (today only a wrong PIN). It is the failure mirror of decline: without
-// it a wrong PIN would strand the inviter on a stale pending invite, because the
-// joiner (EAP Peer) detects the bad MAC first and never drives the Completion
-// round that would otherwise surface the failure here. Only a reason we
-// recognize is honored, so a peer can't stamp arbitrary text onto the invite;
-// any other cause collapses to a generic failure. It flips the outbound invite
-// to failed and runs the shared teardown (emitting cluster:invite-failed). See
-// handlePairingTerminalSignal.
+// A joiner can signal that it abandoned Completion. The inviter enforces the
+// PIN attempt limit independently of this best-effort notification.
 func (m *Manager) handlePairingFailed(w http.ResponseWriter, env *pairingEnvelope) {
 	m.handlePairingFailedFrom(w, env, "")
 }
@@ -472,30 +519,33 @@ func (m *Manager) handlePairingTerminalSignal(env *pairingEnvelope, state Invite
 	m.finishInviteReason(env.InviteID, state, reason)
 	m.deleteSession(env.InviteID)
 	sess.mu.Unlock()
+	m.notifyOutboundInviteEndedLocked(env.InviteID, notifyMethod)
+	m.inviteMu.Unlock()
+}
 
-	inv, ok := m.getInvite(env.InviteID)
+// Called with inviteMu held after the pending invite has been closed.
+func (m *Manager) notifyOutboundInviteEndedLocked(inviteID, notifyMethod string) {
+	inv, ok := m.getInvite(inviteID)
 	if !ok {
-		m.inviteMu.Unlock()
 		return
 	}
 	inv.Pin = nil
 	if err := m.codec.Notify(notifyMethod, inv); err != nil {
 		log.Printf("emit %s: %v", notifyMethod, err)
 	}
-	log.Printf("invite %s: %s by joiner (outbound cleared, reason %q)", env.InviteID, state, reason)
+	log.Printf("invite %s: %s (outbound cleared, reason %q)", inviteID, inv.State, inv.Reason)
 
 	m.maybeLeaveInviteCreatedClusterLocked()
-	m.inviteMu.Unlock()
 }
 
 // prepareJoinerInitialComplete captures the inviter's authenticated PairingInfo
 // while the caller holds sess.mu. The returned invite is published after that
 // lock is released so same-sender supersession can safely lock older sessions.
-func (m *Manager) prepareJoinerInitialComplete(inviteID string, sess *pairingSession) *Invite {
+func (m *Manager) prepareJoinerInitialComplete(inviteID string, sess *pairingSession) (*Invite, error) {
 	pi, cert, err := parsePairingInfo(sess.peer.ServerInfo())
 	if err != nil {
 		log.Printf("pairing %s: cannot read inviter PairingInfo: %v", inviteID, err)
-		return nil
+		return nil, err
 	}
 	sess.peerPairing = pi
 	sess.peerCert = cert
@@ -514,7 +564,7 @@ func (m *Manager) prepareJoinerInitialComplete(inviteID string, sess *pairingSes
 		ClusterFriendlyName: pi.ClusterFriendlyName,
 		State:               inviteStatePending,
 		CreatedAt:           now,
-	}
+	}, nil
 }
 
 type supersededInboundInvite struct {
@@ -649,7 +699,7 @@ func (m *Manager) onInviterPaired(inviteID string, sess *pairingSession) error {
 // onInviterPaired so the commit and its abort path are unit-testable without a
 // full EAP-NOOB handshake (onInviterPaired's only extra job is parsing the
 // joiner PairingInfo off the completed eap-noob server).
-func (m *Manager) finalizePairing(inviteID string, sess *pairingSession, pi *PairingInfo, cert *x509.Certificate) error {
+func (m *Manager) finalizePairing(inviteID string, sess *pairingSession, pi *eapnoob.PairingInfo, cert *x509.Certificate) error {
 	now := time.Now().UnixMilli()
 	committed, pinErr := m.commitPairing(sess, pi, cert, now)
 	if pinErr != nil {
@@ -697,7 +747,7 @@ func (m *Manager) finalizePairing(inviteID string, sess *pairingSession, pi *Pai
 //
 // Either way it never resurrects a pin/member the removal was meant to drop.
 // Returns whether it committed and any pin error.
-func (m *Manager) commitPairing(sess *pairingSession, pi *PairingInfo, cert *x509.Certificate, now int64) (committed bool, err error) {
+func (m *Manager) commitPairing(sess *pairingSession, pi *eapnoob.PairingInfo, cert *x509.Certificate, now int64) (committed bool, err error) {
 	m.withClusterComposition(func() {
 		if m.teardownPending.Load() {
 			err = fmt.Errorf("cluster teardown is pending")
@@ -762,7 +812,7 @@ func testCommitDelay() {
 // pinPeer durably pins a peer's certificate in the trusted-node store, carrying
 // the endorsements that vouch for it (this node's own endorsement at pair time,
 // plus any gathered via gossip).
-func (m *Manager) pinPeer(pi *PairingInfo, cert *x509.Certificate, endorsements []Endorsement) error {
+func (m *Manager) pinPeer(pi *eapnoob.PairingInfo, cert *x509.Certificate, endorsements []Endorsement) error {
 	return m.trust.Pin(&TrustedPin{
 		NodeUUID:        pi.NodeUUID,
 		NodeID:          pi.NodeID,
@@ -777,7 +827,7 @@ func (m *Manager) pinPeer(pi *PairingInfo, cert *x509.Certificate, endorsements 
 }
 
 // recordMember upserts a ClusterNode for a peer described by its PairingInfo.
-func (m *Manager) recordMember(pi *PairingInfo, state MembershipState, joinedAt *int64) {
+func (m *Manager) recordMember(pi *eapnoob.PairingInfo, state MembershipState, joinedAt *int64) {
 	host, port := splitAddr(pi.Addr, m.port)
 	m.upsertMember(&ClusterNode{
 		ID:             pi.NodeID,
@@ -799,6 +849,10 @@ func respondPairing(w http.ResponseWriter, send []byte) {
 	if len(send) > 0 {
 		out.Msg = base64.StdEncoding.EncodeToString(send)
 	}
+	writePairingResponse(w, out)
+}
+
+func writePairingResponse(w http.ResponseWriter, out pairingEnvelope) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)
 }

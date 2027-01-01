@@ -11,6 +11,127 @@ published releases on GitHub.
 Builds from this repository are unsigned and configure no update feed, so
 automatic updates are unavailable in them.
 
+## 1.1.26 — Engine update checks can recover after a slow GitHub quota response (#282)
+
+- When GitHub reports that its hourly API quota is exhausted, PAIR gives the public release page up to 10 seconds to return update information.
+
+## 1.1.25 — Keep in-app engine updates available after reinstalling PAIR on Windows (#280)
+
+- Windows users who keep their engine data when uninstalling PAIR can update their PAIR-installed Ollama and llama.cpp engines in the app after reinstalling.
+
+## 1.1.24 — Dismiss an engine update notice across the cluster (#274)
+
+- Dismiss an engine update notice once on all connected desktops, or use × to close it on this device. The update stays available in engine settings. A newer release gets its own notice.
+
+## 1.1.23 — Debian purge removes the LM Studio daemon installed by PAIR (#273)
+
+- Running `apt purge nvpair` cleans up the LM Studio daemon installed by PAIR and preserves downloaded models. A plain `apt remove nvpair` keeps the daemon and its ownership record for reinstall.
+
+## 1.1.22 — Reject malformed peer identifiers when pairing or joining a cluster (#260)
+
+- Cluster peers are now identified only by canonical lowercase UUIDs. A peer whose certificate or pairing details carry any other identifier, including a path-like one, is refused instead of being trusted.
+- Every service that reads the trusted-peer store now applies the same rule, so a pin the cluster manager rejects is no longer trusted by any other service.
+- Existing trusted peers whose identifier is not a canonical UUID will no longer load and must be paired again.
+
+## 1.1.21 — Keep engine updates discoverable during GitHub quota limits (#272)
+
+- PAIR can discover verified engine updates when a shared network exhausts
+- its GitHub API quota. If an update check still fails, the engine row
+- shows its status and retry information. If GitHub rate-limits an update
+- already offered, PAIR shows the retry time in your local time zone and
+- enables Retry when the cooldown ends.
+
+## 1.1.20 — Allow more time for llama.cpp updates on macOS (#266)
+
+- PAIR gives llama.cpp up to 30 seconds to report its build on macOS. If the downloaded build takes too long, the update dialog explains the timeout and the current installation stays available.
+
+## 1.1.19 — Corrected 1.1.8 note on how node lists show a node that shuts down (#253)
+
+- Correction to the 1.1.8 notes: a node that shuts down tells other mDNS caches on the network, such as Bonjour on macOS and Avahi on Linux, to forget it about a second later instead of up to two minutes later. PAIR's own node lists do not use that message, so they do not update immediately. An unpaired node that shuts down usually leaves them about a minute later. A paired node stays in the Overview and the terminal interface's Nodes tab and changes to Offline there, usually one to two minutes after it shuts down. The tray or menu bar window lists only online nodes, so the node leaves it at the same time.
+- Cluster Manager, Node Info and Workload Manager report new component versions. Since 1.1.8 their builds have included a warning for when the node identity cannot be saved, which their reported versions did not reflect until now.
+
+## 1.1.18 — Keep LM Studio updates available after reinstalling PAIR (#265)
+
+- PAIR recognizes a retained LM Studio installation when its daemon is still running. The Update button also reflects changes when the engine stops or starts.
+
+## 1.1.17 — Discover compatible upstream vLLM updates (#262)
+
+- PAIR can offer newer vLLM releases on Linux and Apple Silicon and explain when a platform or package constraint blocks a release.
+
+## 1.1.16 — Pairing invitations close after three incorrect PIN attempts (#258)
+
+- The desktop and terminal show how many PIN attempts remain. After three incorrect attempts, send a new invitation from the inviting device to try again.
+
+## 1.1.15 — llama.cpp updates on arm64 CUDA nodes (#254)
+
+- Windows on Arm and Linux arm64 nodes, such as DGX Spark, are offered managed llama.cpp updates again after llama.cpp moved its arm64 builds to a newer CUDA 13 release.
+- PAIR updates the llama.cpp server and its CUDA runtime together, using a newer CUDA release only within the same major version.
+
+## 1.1.14 — Engine update checks run on each machine's engine manager (#251)
+
+- Each machine now checks its own engines for updates shortly after startup and about every six hours, and the desktop app and terminal show what it finds, instead of each polling on its own.
+
+## 1.1.13 — Hide the macOS Dock icon while PAIR runs in the background (#193)
+
+- Add an opt-in setting to hide the Dock icon while the main window is hidden or closed and restore it when reopened.
+
+## 1.1.12 — Manage engine updates from the terminal (#239)
+
+- The terminal shows installed and available engine versions for the selected node.
+- Press Shift+U to apply a managed engine update, or view the vendor’s update instructions for an external installation.
+
+## 1.1.11 — Update an inference engine on a paired node (#238)
+
+- Engine settings now shows updates available on a selected paired node.
+- Apply a managed update on that node and follow its progress, or view the vendor’s instructions for an external installation.
+
+## 1.1.10 — Show and apply updates for llama.cpp, LM Studio, and vLLM (#237)
+
+- Engine settings shows applicable updates for llama.cpp, LM Studio, and vLLM.
+- Apply eligible managed updates in PAIR or open the vendor’s instructions for an external installation.
+
+## 1.1.9 — Check for Ollama updates on the local node (#236)
+
+- The desktop shows installed and available Ollama versions and notifies you once per release in each app session.
+- Update a PAIR-managed Ollama installation from Engine settings or open the vendor’s update instructions for an external installation.
+
+## 1.1.8 — PAIR no longer claims the computer's hostname on the local network (#235)
+
+- The node scanner advertises a synthetic host record name derived from the node's identity instead of the computer's hostname, so running PAIR no longer makes macOS rename the computer's Local hostname (the `<name>-2` suffix).
+- Node records are now fully retracted on shutdown, so peer lists update immediately instead of after cached entries expire.
+- Node names shown in the application are unchanged.
+
+## 1.1.7 — Ollama decision-model requests are routed by model (#241)
+
+- Requests to Ollama's decision-model endpoint (`/v1/systemone`) now go only to nodes that have the model, fail over when a node no longer has it, and show in the Jobs list.
+
+## 1.1.6 — Engine settings now refuse proxy ports a running engine is holding, and a failed
+apply no longer leaves the engine's proxy unbound after a restart. (#232)
+
+- Choosing a proxy port that the running engine listens on is rejected in the
+-   settings preview instead of failing the apply.
+- After a failed settings apply, the proxy facade spawns on the last applied
+-   port again instead of the port that just failed to bind.
+
+## 1.1.5 — Cross-process tests run beside a running installation (#230)
+
+- The Go cross-process test suite no longer requires quitting the running service stack first: each run allocates its own worker port block, so it can run alongside a live installation.
+- The broker accepts an optional `--port-base` to place its six-port worker block elsewhere. The shipped application keeps using the standard block, 14318-14323.
+- Manually added nodes follow the broker's resolved node-info port when the block is moved.
+
+## 1.1.4 — Simplify pairing code and reject out-of-order messages (#184)
+
+- Pairing rejects premature completion and key-exchange messages, preventing authentication bypasses, crashes, and stuck pairing sessions.
+
+## 1.1.3 — Recover model catalogs without reopening Add model (#219)
+
+- Add model distinguishes unavailable catalogs from empty results and provides Retry with a countdown to automatic recovery attempts.
+- Temporary request and server failures can recover sooner while preserving cached results and upstream rate limits.
+
+## 1.1.2 — Local engine starts reject non-loopback bind addresses (#81)
+
+- `engine:start` and `engine:install` now reject non-loopback `bind` overrides with `-32602`, closing an accidental LAN exposure of the unauthenticated engine API. Remote starts already hard-bind loopback; local starts now match. A deliberate opt-in exists: the `engine_allow_lan_bind` node setting (default false, readable via `settings/get-engine-allow-lan-bind`) lets operators permit non-loopback binds. It is read live on every start, so no restart is needed.
+
 ## 1.1.1 — Keep cluster inference available while vLLM starts (#218)
 
 - Re-enabling vLLM now lets requests fail over to another eligible model owner while the local engine loads.

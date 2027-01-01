@@ -175,6 +175,14 @@ The `engine:catalog` request accepts `modelSource` for a peer's saved choice.
 Omitting it uses this node's setting. Only `huggingface` and `modelscope` are
 accepted for llama.cpp; each source keeps its own browse/search cache.
 
+Fetched catalogues coalesce concurrent callers and retain a complete cached
+list if refresh fails. A transport or HTTP 5xx failure permits another attempt
+after five seconds. Other failures, including HTTP 429 without `Retry-After`,
+retain a two-minute backoff. A valid `Retry-After` delta or HTTP date is honored
+for failed listings; the longest delay applies when several publishers or file
+listings fail. These are cooldowns checked on the next request, not background
+fetch timers. Catalogue request and response payloads are unchanged.
+
 ModelScope's public GGUF catalogue is normalized through the same quantization
 and generative-model filters as Hugging Face. Browse and search each read one
 50-entry page by downloads, the largest ModelScope serves, and list each
@@ -233,12 +241,27 @@ implementation is used.
   mutual TLS for pinned LAN peers. The cluster-control listener also requires
   mutual TLS for pinned peers.
 - Engines bind loopback by default, but `runtime.bind` can open an inference
-  engine to the LAN. Ollama defaults to `0.0.0.0`; `engine:start {bind}` can
-  override this for one call.
+  engine to the LAN. `engine:start {bind}` can override this for one call,
+  but a non-loopback `bind` is honored only when the `engine_allow_lan_bind`
+  node setting is on — otherwise `engine:start` rejects it with `-32602`
+  (`bind must be a loopback address`).
 - Downloads use HTTPS, except for loopback HTTP, and are checksum-verified
   when the manifest pins a `sha256`.
 - Fully testable end-to-end with no real engines, network, or installers in the test path.
 - Small, readable, minimal-dependency.
+
+Managed vLLM discovery and installation use the same resolved package set. The
+resolver selects a stable release with compatible Python wheels, verifies the
+published CUDA variant on Linux or the matching Metal release on macOS, and
+locks the binary dependencies and hashes. When Metal requires build metadata
+from commit-pinned MLX projects, explicit Update completes the dependency lock
+before stopping the engine. Background checks never run source builds. Compatibility
+warnings use the existing service error stream. The bundled recipe supplies
+the version for a fresh installation. A Linux offer retains the CUDA requirement
+of its selected wheel. Update compares it with the current driver's reported
+support before stopping the engine. If the driver reports a lower capability,
+the service withdraws the offer, publishes the updated engine state, and
+resets the discovery schedule.
 
 ## 6. Inputs and Outputs
 
@@ -255,8 +278,25 @@ implementation is used.
   awaiting_model?: boolean
   healthy: boolean
   port: number
+  update?: { currentVersion, latestVersion, releaseUrl, installType, downloadUrl? }
+  updateNoticeDismissed: boolean
+  updateCheckFailure?: { reason, lastSuccessAt?, nextRetryAt? }
 }
 ```
+
+`update` is the newer release the engine manager's own update watcher last found for an installed engine, and is absent when none is known. The watcher checks the vendor shortly after startup and then about every six hours, with jitter, and publishes any change through `engine:state-changed`. Clients render `update` and do not schedule checks. Setting `NVPAIR_NO_UPDATE_CHECK` to a non-empty value turns the watcher off.
+
+When the LM Studio host or detected CLI path changes, the manager refreshes the update action for the same product and installed version. It publishes a changed offer even if the engine is still running at the same port. If it cannot read the host, it keeps the last confirmed offer and schedules a fresh check for the next watcher sweep. A confirmed change of product or version clears the previous offer.
+
+For llama.cpp, the manager reads `/props` from a running server or runs `llama-server --version` for a stopped installation. The command has up to 30 seconds on macOS and five seconds on Windows and Linux. On macOS the complete discovery request has 50 seconds for the local checks and release lookup. A controller allows up to one minute for a peer’s llama.cpp check, since the peer may be a Mac. An earlier caller deadline still applies.
+
+For a GitHub rate limit that blocks a requested update, `engine:update` includes the earliest retry time in `error.data.retryAt` (Unix milliseconds). For a peer update, the target publishes the same `retryAt` on its `errors:report`.
+
+A failed check publishes `updateCheckFailure` and keeps the last confirmed offer. The reason is `github-rate-limit` or `check-failed`. Times are Unix milliseconds. `lastSuccessAt` is present after a successful check for this installation in the current service session. `nextRetryAt` is the scheduled retry when automatic checks are enabled. The next successful check clears the failure. GitHub limits with a server deadline are retried around that deadline. Without a usable deadline, the shared cooldown starts at 30 minutes. Repeated secondary limits without a deadline double it up to six hours. Other lookup failures are retried in about 30 minutes. If a lifecycle operation prevents or invalidates the check, the next sweep retries without publishing a new failure.
+
+When the hourly GitHub REST quota is exhausted, llama.cpp, Ollama and managed vLLM on Apple Silicon can use the selected release’s public GitHub metadata. External vLLM installations use the public latest-release redirect. Managed Linux vLLM and LM Studio use their own upstream sources. Managed offers still require matching platform archives and their published SHA-256 digests. A missing or unreadable list fails the check.
+
+The GitHub API request has up to 10 seconds. If the hourly quota is exhausted, the public release lookup gets up to 10 seconds of its own for all requests combined. Each release lookup has a 20-second limit including time spent waiting for another lookup of the same repository. Cancellation or an earlier caller deadline stops the lookup sooner.
 
 `LogLine` object (entry in `engine:logs`):
 ```json
@@ -306,9 +346,13 @@ Requests (caller → service):
 | `engine:describe` | `{ engine }` | the engine's manifest |
 | `engine:status` | `{ engine, port? }` | `EngineStatus`; an error for an engine this host cannot run |
 | `engine:install` | `{ engine }` | `EngineStatus` (after install) |
+| `engine:check-updates` | `{ engine }` | `{ updateAvailable: null }` when the engine is absent or no applicable update is available. A newer release yields `{ updateAvailable: { currentVersion, latestVersion, releaseUrl, installType, downloadUrl? } }`. `releaseUrl` links to release information. `installType` is `managed` or `external`. External offers include `downloadUrl` for the vendor's update page. Failed release lookups return an RPC error and publish `EngineStatus.updateCheckFailure` while retaining the last confirmed offer. A successful result refreshes `EngineStatus.update` and clears the failure, so this is the "check now" path; scheduled checks are the watcher's. |
+| `engine:update` | `{ engine }` | `EngineStatus` after updating a local managed installation. Checks ownership and preserves the running or stopped state. External installs are refused. |
+| `engine:dismiss-update-notice` | `{ engine, latestVersion }` | `null` after recording the current offer's version in `engine-state.json`. Repeated requests for the same current offer succeed. A superseded offer or a persistence failure returns an error. |
+| `engine:remote-dismiss-update-notice` | `{ node, engine, latestVersion }` | Forwards the acknowledgment to the selected pinned peer. Its engine status carries `updateNoticeDismissed` and retains the update offer. Older peers omit the field. |
 | `engine:uninstall` | `{ engine }` | `EngineStatus` (after removal) |
 | `engine:uninstall-managed` | — | `{ engines: [{ engine, removed, error? }] }` — removes the engines this service installed, selected by their install marker, each through the `engine:uninstall` path. Backs both clients' "reset all data"; the platform uninstallers reach the same code through `--uninstall-managed` because they have no broker. Neither `removed` nor `error` means the engine was left alone as not ours. |
-| `engine:start` | `{ engine }` | `EngineStatus` (after readiness) |
+| `engine:start` | `{ engine, port?, bind? }` | `EngineStatus` (after readiness); a non-loopback `bind` is rejected with `-32602` (`bind must be a loopback address`) unless the `engine_allow_lan_bind` node setting is on |
 | `engine:stop` | `{ engine }` | `EngineStatus` |
 | `engine:restart` | `{ engine }` | `EngineStatus` |
 | `engine:action` | `{ engine, action, params, opId? }` | the engine's raw response; `opId` names a `pull_model` request on its download's frames (§14) |
@@ -319,7 +363,9 @@ Requests (caller → service):
 | `engine:models` | — | `{ models: [string], modelsByEngine?, loadedByEngine?, downloadedByEngine? }` — advertised, loaded, and downloaded model lists |
 | `engine:catalog` | `{ engine, platform?, arch?, query?, modelSource? }` | `{ models: [CatalogModel], source, platform?, arch?, fetchedAt?, searchable?, query? }` — the models an engine can **download**. Ollama, LM Studio, and vLLM have fixed sources; llama.cpp uses its selected source. Ollama's is compiled in (`catalog/ollama-models.json`, no network), LM Studio's is the `lmstudio-community` Hugging Face org fetched live and cached, and llama.cpp's Hugging Face browse list is the GGUF repos of `ggml-org`, `bartowski`, and `unsloth`, fetched live and cached, offered as `repo:Q4_K_M`. vLLM offers open, text-generating safetensors repos from Hugging Face. Both llama.cpp and vLLM are `searchable`: a `query` searches llama.cpp's selected source for GGUF repos or Hugging Face for vLLM safetensors repos, each query cached on its own, and is echoed back; a query over 100 characters is an error rather than being shortened; other sources ignore it and return their whole list. `platform` and `arch` are the GOOS and GOARCH the models will be installed on; omitting both means this host, and naming a platform without an arch leaves the arch unknown rather than borrowing this host's. `appleOnly` rows (MLX) are kept only for a `darwin`/`arm64` target. An engine with no curated source is an error, not an empty list. The Ollama reply is a single multi-megabyte frame — every hop on its path must allow `jsonrpc.WorkerFrameBytes`. |
 | `engine:remote-get-installed` | `{ node }` | `{ engines: [EngineStatus] }` from the remote node |
-| `engine:remote-install` | `{ node, engine, start? }` | `{ opId, status }` after the remote install |
+| `engine:remote-install` | `{ node, engine, start? }` | `{ opId, status }` after the remote install. Error `-32001` means the peer reported a terminal failure. |
+| `engine:remote-check-updates` | `{ node, engine }` | The target's `engine:check-updates` result, including its vendor URL for an external installation. A failed release lookup returns an error and updates the target's `updateCheckFailure`. |
+| `engine:remote-update` | `{ node, engine }` | `{ opId, status: EngineStatus }` after the target updates its managed installation. Progress is published as `engine:remote-progress` with `op: "update"`. Error `-32001` identifies a peer-reported terminal failure. Transport failures use `-32000`. |
 | `engine:remote-pull-model` | `{ node, engine, model?, params?, opId? }` | `{ opId, result }` after the remote pull; `opId` is the caller's, or one minted for it (§14) |
 | `engine:remote-load-model` | `{ node, engine, model }` | the remote action result |
 | `engine:remote-unload-model` | `{ node, engine, model }` | the remote action result |
@@ -347,7 +393,14 @@ return a partial list. `GET /v1/models` instead returns 503 in those cases, so
 peers keep their previous model list. If only one engine's model-list action
 fails, the HTTP response still includes results from engines that succeeded.
 
-Notifications (service → caller): `ready{version}`, `engine:state-changed{EngineStatus}`, `engine:models-changed{engine, models}` (pushed when an engine's served, loaded-in-memory or downloaded model list changes; `models` is the full `engine:models` shape), `engine:install-progress{engine, stage, percent?, error?}` (`error` on the terminal `failed` frame), `engine:pull-progress{engine, model, op, stage, percent?, message, opIds?}` (live progress for a local model pull driven via `engine:action{action:"pull_model"}` — the local counterpart of `engine:remote-progress`; `opIds` names the requests the frame speaks for by the `opId` each was sent with, and is absent when none named one), `engine:remote-progress{opId, node, engine, model, op, stage, percent?, message, opIds?}` (live progress relayed from a remote install/pull; `opId` is the one an `engine:remote-pull-model` was sent with, or else one minted for the operation, and `opIds`, on the frame a pull's download ends on, names the download's other pulls that ended here before that pull did; `model` is set for a pull and absent for an install), and `errors:report` / `errors:clear` (consumed by `nvpair-errors` via the Broker). `install` / `start` / `stop` / `restart` / `action` / `remote-*` each run in their own goroutine so the read loop never blocks; their responses arrive when the op completes.
+Pinned peers can subscribe to `GET /v1/engine-settings/events?include=update-notices`.
+In addition to the settings snapshots and heartbeats, the stream sends
+`{"updateNoticesChanged":true}` on connection and after a new dismissal is saved.
+The observer emits `engine:remote-update-notices-changed {nodeId}` using the
+authenticated stream's owner. Clients fetch that node's current engine status.
+Subscribers omitting the query continue to receive only settings snapshots and heartbeats.
+
+Notifications (service → caller): `ready{version}`, `engine:state-changed{EngineStatus}`, `engine:models-changed{engine, models}` (pushed when an engine's served, loaded-in-memory or downloaded model list changes; `models` is the full `engine:models` shape), `engine:install-progress{engine, stage, percent?, error?}` (`error` on the terminal `failed` frame), `engine:pull-progress{engine, model, op, stage, percent?, message, opIds?}` (live progress for a local model pull driven via `engine:action{action:"pull_model"}` — the local counterpart of `engine:remote-progress`; `opIds` names the requests the frame speaks for by the `opId` each was sent with, and is absent when none named one), `engine:remote-progress{opId, node, engine, model, op, stage, percent?, message, opIds?}` (live progress relayed from a remote install, update, or pull; `opId` is the one an `engine:remote-pull-model` was sent with, or else one minted for the operation, and `opIds`, on the frame a pull's download ends on, names the download's other pulls that ended here before that pull did; `model` is set for a pull and absent for an install or update), and `errors:report` / `errors:clear` (consumed by `nvpair-errors` via the Broker). `install` / `update` / `start` / `stop` / `restart` / `action` / `remote-*` each run in their own goroutine so the read loop never blocks; their responses arrive when the op completes.
 
 `percent` on all three progress notifications follows one rule: it is present only when the step is measurable (download bytes, byte-progress pulls) or terminal (`100` on install `done` / `already-installed`, `-1` on install `failed` and pull `error`). An indeterminate step omits it — the install `verified` and `installing` stages always do, because the install command is opaque — and a consumer renders the stage alone rather than a percentage.
 
@@ -367,11 +420,11 @@ Example `engine:pull-progress` (stdout):
 - `manifest_version` gates manifest-schema evolution: unknown optional fields are ignored (backward-compatible growth); a version higher than supported is rejected.
 
 ### 7.2 Remote engine management (the `ec` surface)
-With `--control-port` and a clustered `--cluster-dir`, engine-manager serves a cluster-scoped remote-control surface over pin-based mTLS (`nvpair-shared/clustertrust`): it presents this node's cluster leaf, requires a client cert, and `403`s any caller that isn't a byte-for-byte pinned cluster peer. The listener is bound whenever `--control-port` is set and admits callers by live membership — its leaf is resolved per handshake, so an unclustered node presents none and every handshake is refused — so no restart is needed on `cluster:identity-changed`; the broker registers `ec` whenever a cluster dir is configured. Routes under `/v1`: `GET /engines`, streaming `POST /engines/install` and `/models/pull` (chunked NDJSON — zero+ `{"type":"progress"}` frames then one terminal `{"type":"result"}`/`{"type":"error"}` frame; a pull's stream carries only the frames of the download its request runs as, and its progress frames and result name that download in `download`, the peer's ID for it), non-streaming `POST /models/{load,unload,delete,cancel-pull}`, and non-streaming `POST /engines/{start,stop}` returning `EngineStatus`.
+With `--control-port` and a clustered `--cluster-dir`, engine-manager serves a cluster-scoped remote-control surface over pin-based mTLS (`nvpair-shared/clustertrust`): it presents this node's cluster leaf, requires a client cert, and `403`s any caller that isn't a byte-for-byte pinned cluster peer. The listener is bound whenever `--control-port` is set and admits callers by live membership — its leaf is resolved per handshake, so an unclustered node presents none and every handshake is refused — so no restart is needed on `cluster:identity-changed`; the broker registers `ec` whenever a cluster dir is configured. Routes under `/v1`: `GET /engines`, streaming `POST /engines/install`, `/engines/update`, and `/models/pull` (chunked NDJSON — zero+ `{"type":"progress"}` frames then one terminal `{"type":"result"}`/`{"type":"error"}` frame; a pull's stream carries only the frames of the download its request runs as, and its progress frames and result name that download in `download`, the peer's ID for it), non-streaming `POST /engines/check-updates` returning `{ updateAvailable }`, non-streaming `POST /models/{load,unload,delete,cancel-pull}`, and non-streaming `POST /engines/{start,stop}` returning `EngineStatus`.
 
 The `engine:remote-*` methods are the client half. Engine-manager subscribes to the broker relay with `discovery:subscribe{services:[ec]}` and replaces its `ec` directory from each `discovery:nodes` snapshot. Admission requires `identityVerification: "local"`, or `identityVerification: "pinned"` with `trusted: true`, together with an `ec` service, a nonzero service port, and at least one candidate address. Entries are keyed by verified `hostUuid`; owned local records need no peer pin for directory admission, and unverified records are excluded.
 
-For each call, engine-manager resolves the target `node` from that directory, refreshes the live mesh, and requires clustered membership and a current target pin before dialing the `ec` surface over mTLS. It relays each streamed progress frame up as `engine:remote-progress` (keyed by the `opId` the caller named a pull with, or else a minted one) and settles the request on the terminal frame. Remote install/pull run for the operation's full duration (no broker-imposed timeout); remote stop and model unload are fast request/response. Remote start, model delete, Ollama and vLLM model loads (a vLLM load restarts the engine on the new model), and download cancel can answer only after slow work on the peer — an engine reaching readiness, a model loading, a download stopping — so they use the readiness-sized response budget, and remote start waits for the engine's bounded readiness result.
+For each call, engine-manager resolves the target `node` from that directory, refreshes the live mesh, and requires clustered membership and a current target pin before dialing the `ec` surface over mTLS. It relays each streamed progress frame up as `engine:remote-progress` (keyed by the `opId` the caller named a pull with, or else a minted one) and settles the request on the terminal frame. Remote install, update, and pull run for the operation's full duration (no broker-imposed timeout); remote stop and model unload are fast request/response. Remote start, model delete, Ollama and vLLM model loads (a vLLM load restarts the engine on the new model), and download cancel can answer only after slow work on the peer — an engine reaching readiness, a model loading, a download stopping — so they use the readiness-sized response budget, and remote start waits for the engine's bounded readiness result.
 
 The remote client reads NDJSON one line at a time with the shared worker-path
 8 MiB buffer limit (`remoteStreamFrameBytes = maxFrameBytes`), including the line
@@ -422,13 +475,13 @@ fails it with the peer's error message.
   limits.
 - **Scalability**: a handful of engines per node; one managed instance per engine in v1.
 - **Reliability**: best-effort; readiness + health probes; automatic restart on crash is planned but **not yet implemented** (see §4); install is one-shot and idempotent (detect short-circuits).
-- **Security**: **user mode only — no admin/sudo at runtime** (escalation reserved for product install and uninstall time: the Windows uninstaller is elevated and runs `--uninstall-managed`, which for that reason loads only the manifests compiled into the binary, never the user-writable override directory); both optional LAN listeners terminate pin-based mTLS and reject unpinned peers — the read-only model-list listener (`em`) because a node's model inventory is cluster data, and the `ec` control listener because its routes are privileged; `em` additionally serves plaintext on loopback only, for this node's own scanner; engines bind loopback by default, but a manifest's `runtime.bind` may open an inference engine to the LAN (Ollama defaults to `0.0.0.0`, overridable per-call); downloads are HTTPS-only (plain HTTP only from loopback) and checksum-verified before execution when the manifest pins a `sha256` (an unpinned fetch is HTTPS-only with a loud warning, like a `script` install).
+- **Security**: **user mode only — no admin/sudo at runtime** (escalation reserved for product install and uninstall time: the Windows uninstaller is elevated and runs `--uninstall-managed`, which for that reason loads only the manifests compiled into the binary, never the user-writable override directory); both optional LAN listeners terminate pin-based mTLS and reject unpinned peers — the read-only model-list listener (`em`) because a node's model inventory is cluster data, and the `ec` control listener because its routes are privileged; `em` additionally serves plaintext on loopback only, for this node's own scanner; engines bind loopback by default, but a manifest's `runtime.bind` may open an inference engine to the LAN; a per-call `bind` overrides it for one call, but a non-loopback value is honored only when the `engine_allow_lan_bind` node setting is on, otherwise `engine:start` rejects it with `-32602` (`bind must be a loopback address`); downloads are HTTPS-only (plain HTTP only from loopback) and checksum-verified before execution when the manifest pins a `sha256` (an unpinned fetch is HTTPS-only with a loud warning, like a `script` install).
 - **Compliance**: no PII; payloads carry engine/model identifiers and error messages only.
 
 ## 11. Assumptions
 - The orchestrator owns the stdio/IPC pipe and is the only peer; on parent exit (stdin EOF) the service shuts down cleanly — no reconnect or buffering.
 - Manifests are either well-formed (validated) or rejected; authors keep `engine:*` and manifest shapes stable per the versioning rules.
-- Engines bind loopback unless the manifest's `runtime.bind` opts otherwise (inference engines default to `0.0.0.0`; a per-call `bind` overrides); the engine's own startup banner is not trusted — the readiness probe confirms the actual bind.
+- Engines bind loopback unless the manifest's `runtime.bind` opts otherwise; a per-call `bind` overrides for one call, but a non-loopback value is honored only when the `engine_allow_lan_bind` node setting is on, otherwise `engine:start` rejects it with `-32602` (`bind must be a loopback address`); the engine's own startup banner is not trusted — the readiness probe confirms the actual bind.
 - `nvpair-errors` is best-effort; its absence degrades to local logs only.
 
 ## 12. Failure Modes and Mitigations
@@ -455,7 +508,13 @@ fails it with the peer's error message.
 ## 14. Sample usage
 The operator opens the UI; the Broker calls `engine:get-installed`, which returns each manifest's `EngineStatus` (e.g. Ollama `installed:true, running:false`). To set up a missing engine, the Broker sends `engine:install {engine:"ollama"}`: the service downloads the per-OS user-scoped package, checksum-verifies it, runs it user-mode, and re-detects — progress streaming as `engine:install-progress` notifications.
 
-The operator starts it: `engine:start {engine:"ollama"}` resolves the manifest runtime (`OLLAMA_HOST` = `{host}:{port}`, `{host}` from `runtime.bind` defaulting to `0.0.0.0`; per-call `port`/`bind` override either), spawns the process, and waits for the readiness probe before reporting `running:true, healthy:true` in the response and an `engine:state-changed` notification. A periodic health probe keeps the state current; an unexpected exit emits `engine:state-changed` + `errors:report`. If something is already serving the port, `start` **adopts** it instead of spawning a duplicate.
+The operator starts it: `engine:start {engine:"ollama"}` resolves the manifest runtime (`OLLAMA_HOST` = `{host}:{port}`, `{host}` from `runtime.bind` defaulting to `127.0.0.1`; per-call `port`/`bind` override either, but a non-loopback `bind` is honored only when the `engine_allow_lan_bind` node setting is on, otherwise the start is rejected with `-32602`), spawns the process, and waits for the readiness probe before reporting `running:true, healthy:true` in the response and an `engine:state-changed` notification. A periodic health probe keeps the state current; an unexpected exit emits `engine:state-changed` + `errors:report`. If something is already serving the port, `start` **adopts** it instead of spawning a duplicate.
+
+On Windows, update discovery and execution may reclaim a retained Ollama or
+llama.cpp listener after a reinstall. Both require the standard marked
+installation, the matching executable on its port, and model locations outside
+the installation for the running and configured engines. If PAIR cannot verify
+the listener or its model locations, the managed updater declines it.
 
 The operator stops it: `engine:stop {engine:"ollama"}` signals a process the service owns. For an **adopted** engine (no owned process), it resolves the PID bound to the port and terminates it only when that process is running the binary we manage — reclaiming an orphan a prior run left on our own managed port; a genuinely foreign listener (a different image on a different port) is declined with an error naming its PID and image. A user-initiated `stop` records the OFF intent regardless (even when the RPC returns an error), so the health loop and restore-on-restart don't flip the engine back on — clients must not treat a stop error as proof the OFF choice was discarded. The cluster `ec` stop endpoint shares this semantics and may return HTTP 500 while OFF is persisted.
 

@@ -17,6 +17,8 @@ import { EnginesListingModelsWhenStopped } from '@/shared/constants/engines'
 import { createStructuredLogger } from '@/shared/utils/log'
 import getErrorString from '@/shared/utils/get-error-string'
 import { currentPlatform } from '@/shared/utils/platform'
+import { engineProgressKey } from '@/shared/utils/engine-progress'
+import { remoteEngineErrorId } from '@/shared/utils/remote-engine-error'
 import {
     getModularBridgeState,
     isUpstreamUnreachableError,
@@ -62,6 +64,8 @@ import type { ManagedEngineUninstall } from '@/shared/types/engine-api'
 import { APP_DISPLAY_NAME } from '@/shared/constants/app'
 
 const log = createStructuredLogger('service-bridge')
+// engine:remote-install/update return this code only for a terminal error from the peer.
+const PEER_ENGINE_OPERATION_FAILED = -32001
 
 export class ModularStartupTimeoutError extends Error {
     constructor(timeoutMs: number) {
@@ -367,15 +371,9 @@ class ModularSupervisor {
     // broker restarts within one app process without adding a second auto-start
     // source of truth (the backend still owns lifecycle persistence).
     private firstOpenEngineStartDone = false
-    // Pinned cluster peer UUIDs (seeded from `nodes:get-initial` at broker ready,
-    // then kept current by the `nodes:changed` membership push, self excluded).
-    // These are the only nodes whose `ec` control surface we can reach, so they
-    // scope the remote-engine-status polling. Keyed by `ClusterNode.nodeUuid` —
-    // the backend keys peers by hostUuid, and it is the same key
-    // discovery/`engine:remote-*` use, never the hostname.
-    private clusterPeerIds = new Set<string>()
-    // Light interval that re-polls clusterPeerIds' authoritative engine status.
+    // Light interval that re-polls peers' authoritative engine status.
     private remoteStatusTimer: ReturnType<typeof setInterval> | null = null
+    private readonly latestRemoteStatusRead = new Map<string, symbol>()
     // Debounced follow-up poll when discovery:nodes-changed lands — the ec peer
     // directory in engine-manager is fed from that relay and may not be ready for
     // the first broker-ready sweep.
@@ -537,6 +535,7 @@ class ModularSupervisor {
         // deliberate shutdown, not a crash.
         this.shuttingDown = true
         stopNodeInfoPoller()
+        this.resetEngineUpdates()
         if (this.remoteStatusDebounceTimer) {
             clearTimeout(this.remoteStatusDebounceTimer)
             this.remoteStatusDebounceTimer = null
@@ -552,7 +551,6 @@ class ModularSupervisor {
         for (const timer of this.discoveryModelRetryTimers.values()) clearTimeout(timer)
         this.discoveryModelRetryTimers.clear()
         this.discoveryModelRetryAttempts.clear()
-        this.clusterPeerIds.clear()
         this.brokerHydrationDone = false
 
         // Teardown is timed phase by phase because a slow quit is otherwise
@@ -633,7 +631,7 @@ class ModularSupervisor {
         name: ModularProcessName,
         method: string,
         params?: JsonValue,
-        onFailure?: (error: string, responseRejected: boolean) => void,
+        onFailure?: (error: string, responseRejected: boolean, data?: JsonValue) => void,
         observeResponse = false
     ): void {
         const child = this.processes.get(name)
@@ -652,7 +650,11 @@ class ModularSupervisor {
                 sublevel: name,
                 message: `failed to send ${method}: ${error}`
             })
-            onFailure?.(error, err instanceof JsonRpcResponseError)
+            onFailure?.(
+                error,
+                err instanceof JsonRpcResponseError,
+                err instanceof JsonRpcResponseError ? err.data : undefined
+            )
         })
     }
 
@@ -679,7 +681,7 @@ class ModularSupervisor {
         context?: Partial<
             Pick<
                 ServiceError,
-                'id' | 'nodeId' | 'engineType' | 'operation' | 'action' | 'modelName'
+                'id' | 'nodeId' | 'engineType' | 'operation' | 'action' | 'modelName' | 'retryAt'
             >
         >
     ): void {
@@ -696,6 +698,7 @@ class ModularSupervisor {
             if (context?.operation) params.operation = context.operation
             if (context?.action) params.action = context.action
             if (context?.modelName) params.modelName = context.modelName
+            if (context?.retryAt) params.retryAt = context.retryAt
             void broker.notify('errors:report', params)
             return
         }
@@ -704,7 +707,16 @@ class ModularSupervisor {
         if (context?.operation) error.operation = context.operation
         if (context?.action) error.action = context.action
         if (context?.modelName) error.modelName = context.modelName
+        if (context?.retryAt) error.retryAt = context.retryAt
         getModularBridgeState().upsertError(error)
+    }
+
+    clearError(id: string): void {
+        if (this.hasProcess('broker')) {
+            void this.callProcess('broker', 'errors:clear', { id }).catch(() => {})
+        } else {
+            getModularBridgeState().clearError(id)
+        }
     }
 
     setLogLevel(level: string): void {
@@ -759,6 +771,7 @@ class ModularSupervisor {
             if (!isCurrent()) return
             this.processes.delete(child.name as ModularProcessName)
             if (child.name === 'broker') {
+                this.resetEngineUpdates()
                 this.brokerReady = false
                 this.brokerHydrationDone = false
                 this.isReady = false
@@ -899,7 +912,7 @@ class ModularSupervisor {
                         inviteId: invite.inviteId
                     })
                 )
-                if (status.state !== 'pending') state.prunePendingInvite(invite.inviteId)
+                state.reconcilePendingInvite(status)
             } catch (err) {
                 // `-32001` (unknown inviteId) means the cluster-manager evicted the
                 // session (terminal or process restart): the invite can never be
@@ -918,11 +931,14 @@ class ModularSupervisor {
      * carries pending invites, which have no reachable control surface yet.
      */
     private setClusterPeerIds(members: ClusterNode[]): void {
-        const selfId = getModularBridgeState().getSelfId()
-        this.clusterPeerIds = new Set(
-            members
-                .filter(m => m.state === 'member' && m.nodeUuid && m.nodeUuid !== selfId)
-                .map(m => m.nodeUuid)
+        const state = getModularBridgeState()
+        const selfId = state.getSelfId()
+        state.setClusterPeerIds(
+            new Set(
+                members
+                    .filter(m => m.state === 'member' && m.nodeUuid && m.nodeUuid !== selfId)
+                    .map(m => m.nodeUuid)
+            )
         )
     }
 
@@ -939,8 +955,8 @@ class ModularSupervisor {
             this.setClusterPeerIds(members)
             log.info({
                 sublevel: 'broker',
-                message: `cluster peer seed: ${this.clusterPeerIds.size} remote member(s)`,
-                data: { peerIds: Array.from(this.clusterPeerIds) }
+                message: 'Cluster peers initialized',
+                data: { peerIds: Array.from(getModularBridgeState().getClusterPeerIds()) }
             })
         } catch (err) {
             log.warn({
@@ -980,10 +996,14 @@ class ModularSupervisor {
         if (!this.brokerReady) return
         const selfId = getModularBridgeState().getSelfId()
         if (selfId && nodeId === selfId) return
+        const read = Symbol()
+        this.latestRemoteStatusRead.set(nodeId, read)
         try {
             const result = await this.callProcess('broker', 'engine:remote-get-installed', {
                 node: nodeId
             })
+            // A sweep started before a dismissal can finish after its immediate refresh.
+            if (this.latestRemoteStatusRead.get(nodeId) !== read) return
             getModularBridgeState().applyRemoteEngineFacts(nodeId, result)
             const engines = objectValue(result)?.engines
             log.info({
@@ -996,6 +1016,9 @@ class ModularSupervisor {
                 sublevel: 'engine-manager',
                 message: `remote engine status for ${nodeId} unavailable: ${getErrorString(err)}`
             })
+        } finally {
+            if (this.latestRemoteStatusRead.get(nodeId) === read)
+                this.latestRemoteStatusRead.delete(nodeId)
         }
     }
 
@@ -1003,7 +1026,7 @@ class ModularSupervisor {
     private async refreshAllRemoteEngineStatus(): Promise<void> {
         if (!this.brokerReady) return
         const selfId = getModularBridgeState().getSelfId()
-        const peerIds = new Set(this.clusterPeerIds)
+        const peerIds = new Set(getModularBridgeState().getClusterPeerIds())
         for (const node of getModularBridgeState().getAvailableNodes()) {
             if (node.id && node.id !== selfId) peerIds.add(node.id)
         }
@@ -1073,11 +1096,13 @@ class ModularSupervisor {
     }
 
     private async hydrateEngineManager(): Promise<void> {
-        if (!this.processes.has('broker')) return
+        const broker = this.processes.get('broker')
+        if (!broker) return
         try {
             const result = await this.callProcess('broker', 'engine:get-installed')
+            if (this.processes.get('broker') !== broker || this.shuttingDown) return
             const obj = objectValue(result)
-            if (!obj || !Array.isArray(obj.engines)) return
+            if (!obj || !Array.isArray(obj.engines) || obj.engines.length === 0) return
             getModularBridgeState().applyEngineManagerList(result)
             for (const engine of obj.engines) {
                 this.refreshManagedEngineModels(engine)
@@ -1088,6 +1113,11 @@ class ModularSupervisor {
                 message: `Unable to hydrate engine-manager state: ${getErrorString(err)}`
             })
         }
+    }
+
+    private resetEngineUpdates(): void {
+        getModularBridgeState().clearEngineUpdates()
+        getModularBridgeState().setClusterPeerIds(new Set())
     }
 
     /**
@@ -1338,8 +1368,8 @@ class ModularSupervisor {
      *   invite; drop it so the receiver's PIN prompt dismisses at once.
      * - `cluster:invite-expired`: an unanswered invite hit its TTL. Emitted on
      *   the receiver too, so drop any matching inbound invite.
-     * - `cluster:invite-failed`: a terminal pairing failure (a wrong PIN evicts
-     *   the session); drop any matching inbound invite.
+     * - `cluster:invite-failed`: terminal pairing failure or PIN attempts exhausted.
+     *   Drop any matching inbound invite.
      * - `nodes:changed`: full membership snapshot.
      * - `cluster:identity-changed`: the local clusterId originated here (create or
      *   adopt-on-join); persist it to node-settings (the cluster_id owner) and
@@ -1382,7 +1412,6 @@ class ModularSupervisor {
             return
         }
         if (notification.method === 'cluster:invite-failed') {
-            // Terminal pairing failure — a wrong PIN evicts the session.
             // The inviter emits this; on the sender the outbound invite lives in
             // the renderer pairing hook, reconciled via the cluster:invite-status
             // poll, so this is normally a no-op here. Prune any matching inbound
@@ -1562,6 +1591,11 @@ class ModularSupervisor {
     }
 
     private handleEngineManagerNotification(notification: JsonRpcNotification): void {
+        if (notification.method === 'engine:remote-update-notices-changed') {
+            const nodeId = stringValue(objectValue(notification.params)?.nodeId)
+            if (nodeId) void this.refreshRemoteEngineStatus(nodeId)
+            return
+        }
         if (notification.method === 'engine:settings-changed') {
             try {
                 emitBridgePush('engines:settings-changed', parseEngineSettings(notification.params))
@@ -1899,40 +1933,58 @@ class ModularSupervisor {
     }
 
     /**
-     * Install (and optionally start) an engine on a remote peer via
-     * `engine:remote-install`. Streams progress frames as `engine:remote-progress`
-     * but its terminal is only the awaited RPC reply, so we clear the optimistic
-     * `installing` op here and refresh the peer's authoritative status.
+     * A peer streams install and update progress through the same channel.
+     * Its terminal RPC reply confirms whether the operation succeeded.
      */
-    async installEngineRemote(
+    async installOrUpdateEngineRemote(
         nodeId: string,
         engine: string,
         engineType: EngineType,
-        start: boolean
+        operation: 'install' | 'update',
+        start = false
     ): Promise<void> {
         const state = getModularBridgeState()
+        const remoteOperation: 'remote-install' | 'remote-update' = `remote-${operation}`
+        const errorId = remoteEngineErrorId(remoteOperation, engineType, nodeId)
         state.beginRemoteEngineOp(nodeId, engineType, 'installing')
         try {
-            await this.callProcess(
-                'broker',
-                'engine:remote-install',
-                { node: nodeId, engine, start },
-                PULL_TIMEOUT_MS
-            )
-            await this.refreshRemoteEngineStatus(nodeId)
+            if (operation === 'update') {
+                const result = await this.callProcess(
+                    'broker',
+                    'engine:remote-update',
+                    { node: nodeId, engine },
+                    PULL_TIMEOUT_MS
+                )
+                state.applyRemoteEngineStatusResult(nodeId, engineType, objectValue(result)?.status)
+            } else {
+                await this.callProcess(
+                    'broker',
+                    'engine:remote-install',
+                    { node: nodeId, engine, start },
+                    PULL_TIMEOUT_MS
+                )
+                await this.refreshRemoteEngineStatus(nodeId)
+            }
+            this.clearError(errorId)
         } catch (err) {
-            // Use engine-manager's canonical error identity so a rejection here
-            // upserts the backend's own report (and offers retry) rather than
-            // duplicating it under a UI-synthesized id.
+            // A lost connection can interrupt the stream before its terminal frame.
+            emitBridgePush('engines:progress-cleared', {
+                key: engineProgressKey({ nodeId, engineType, operation: 'install' })
+            })
+            if (err instanceof JsonRpcResponseError && err.code === PEER_ENGINE_OPERATION_FAILED) {
+                // The peer has answered and owns the engine error. Retire any
+                // earlier controller timeout even when the operation itself failed.
+                this.clearError(errorId)
+                return
+            }
             this.reportError(
-                `Failed to install ${engine} on ${nodeId}: ${getErrorString(err)}`,
+                `Failed to ${operation} ${engine} on ${nodeId}: ${getErrorString(err)}`,
                 'error',
-                `engine-remote-install:${nodeId}:${engine}`,
+                undefined,
                 {
-                    id: `engine-manager:install-failed:${engine}`,
-                    nodeId,
-                    engineType: engine,
-                    operation: 'install',
+                    id: errorId,
+                    engineType,
+                    operation: remoteOperation,
                     action: 'retry'
                 }
             )
