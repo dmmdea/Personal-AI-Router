@@ -5,6 +5,7 @@ package tests
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -18,15 +19,14 @@ import (
 const testDomain = "local."
 
 func TestDiscovery_ResolvesRegisteredNode(t *testing.T) {
+	requireMulticastLoopback(t)
 	const (
 		service  = "_test-disc._tcp"
 		instance = "in-proc-test"
 		port     = 55555
 	)
 
-	server, err := zeroconf.Register(instance, service, testDomain, port, []string{"env=test"}, nil)
-	require.NoError(t, err, "register")
-	defer server.Shutdown()
+	registerTestAdvertisement(t, instance, service, testHostOne, port, []string{"env=test"})
 	time.Sleep(500 * time.Millisecond)
 
 	resolver, err := zeroconf.NewResolver(nil)
@@ -62,15 +62,14 @@ func TestDiscovery_ResolvesRegisteredNode(t *testing.T) {
 }
 
 func TestDiscovery_ResolvesMultipleRegisteredNodes(t *testing.T) {
+	requireMulticastLoopback(t)
 	const service = "_test-multi._tcp"
 	instances := []string{"node-alpha", "node-beta", "node-gamma"}
 
-	var servers []*zeroconf.Server
 	for i, inst := range instances {
-		s, err := zeroconf.Register(inst, service, testDomain, 50000+i, nil, nil)
-		require.NoError(t, err, "register %s", inst)
-		servers = append(servers, s)
-		defer s.Shutdown()
+		// registerTestAdvertisement unregisters each advertisement itself when
+		// the test ends.
+		registerTestAdvertisement(t, inst, service, fmt.Sprintf("%s-%d", testHostLoopPrefix, i+1), 50000+i, nil)
 	}
 	time.Sleep(500 * time.Millisecond)
 
@@ -104,14 +103,14 @@ func TestDiscovery_ResolvesMultipleRegisteredNodes(t *testing.T) {
 }
 
 func TestDiscovery_RemovesDepartedNode(t *testing.T) {
+	requireMulticastLoopback(t)
 	const (
 		service  = "_test-rmv._tcp"
 		instance = "removable-node"
 		port     = 55556
 	)
 
-	server, err := zeroconf.Register(instance, service, testDomain, port, nil, nil)
-	require.NoError(t, err, "register")
+	unregister := registerTestAdvertisement(t, instance, service, testHostThree, port, nil)
 
 	// Phase 1: verify discoverable
 	entry := browseForInstance(t, service, instance, 5*time.Second)
@@ -119,7 +118,8 @@ func TestDiscovery_RemovesDepartedNode(t *testing.T) {
 	t.Log("phase 1: service discovered")
 
 	// Shut down the service
-	server.Shutdown()
+	require.True(t, unregister(),
+		"the advertisement never finished unregistering, so grandcat may still be answering for it and the departure this test checks may never happen")
 	time.Sleep(time.Second)
 
 	// Phase 2: verify no longer discoverable

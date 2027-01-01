@@ -127,6 +127,7 @@ their age. Notifications from a previous worker cannot restore its records.
 | `--cluster-manager-path <path>` | `./nvpair-cluster-manager[.exe]` in the CWD | Explicit path to the `nvpair-cluster-manager` binary the broker spawns for cluster pairing / membership. Same optional semantics as `--node-info-path` |
 | `--scheduler-path <path>` | `./nvpair-job-scheduler[.exe]` in the CWD | Explicit path to the `nvpair-job-scheduler` binary the broker spawns for responsive, node-wide workload and GPU-pressure ranking. Same optional semantics as `--node-info-path` |
 | `--cluster-dir <path>` | `cluster/` in the per-user data dir (`%LocalAppData%\Nvidia Corporation\Personal AI Router` on Windows, `~/.config/Nvidia Corporation/Personal AI Router` on Linux) | Cluster identity and pins, threaded to the cluster-scoped workers including node-info. Membership changes take effect without worker restarts. The cluster manager receives its parent as `--config-dir` so readers and the sole writer agree on one directory. Node-info keeps public display HTTP available independently of its peer node inventory handler |
+| `--port-base <n>` | `14318` | First port of the six-port service block (`ni`…`ec`) this broker hands its workers, letting two brokers coexist on one host. **Harness and development plumbing, not a product setting**: the shipped app never passes it, the router and every client resolve workers by discovery rather than by these numbers, and the canonical block stays 14318. Must satisfy `1024 ≤ n ≤ 65530`; an invalid value exits with an error |
 | `--log-level <lvl>` | _(env `NVPAIR_LOG_LEVEL` or `info`)_ | `debug` \| `info` \| `warn` \| `error` |
 | `--version` | | Print version and exit |
 
@@ -375,8 +376,11 @@ A few semantics worth knowing:
 The full service-error snapshot from `nvpair-errors`, relayed verbatim on every change (a bare `ServiceError[]`). **Not opt-in:** following the established error-reporting protocol the broker forwards it unconditionally. Every supervised worker's `errors:report` / `errors:clear` — proxy upstream-unreachable, engine-manager install/exit failures, manual-node probe failures, and the supervisor's own `supervisor:subprocess-crashed:<name>` — is forwarded into `nvpair-errors`, deduped there, and re-emitted here. A client can also inject its own `errors:report` (see Requests below); it is forwarded into `nvpair-errors` the same way a worker's is.
 
 ```
-ServiceError = { id, message, timestamp, nodeId?, severity?, action?, engineType?, operation?, modelName? }
+ServiceError = { id, message, timestamp, nodeId?, severity?, action?, engineType?, operation?, modelName?, retryAt? }
 ```
+
+For an engine update blocked by a rate limit, `retryAt` is the earliest
+retry time in Unix milliseconds. Clients display it in the viewer's local zone.
 
 #### `engine:<event>`
 
@@ -640,13 +644,20 @@ Opt into / out of the `engine:<event>` stream (off by default). Acks `{ subscrib
 
 #### `engine:<method>` (generic relay)
 
-Any other `engine:*` request is forwarded to `nvpair-engine-manager` verbatim and its response relayed straight back. This covers the whole engine control plane: `engine:get-installed`, `engine:describe`, `engine:status`, `engine:install`, `engine:uninstall`, `engine:start`, `engine:stop`, `engine:restart`, `engine:action`, `engine:logs`, `engine:errors`, `engine:models`. Lifecycle ops run for minutes (reporting progress via the `engine:install-progress` / `engine:state-changed` push events), so the relay imposes **no broker-side timeout** — fire the request and watch the event stream for the outcome. Error `-32000 "engine-manager not available"` when no engine-manager is supervised.
+The desktop acknowledges an engine update notice through
+`engine:dismiss-update-notice` on the local node or
+`engine:remote-dismiss-update-notice` on its pinned owner. Both routes carry
+the engine name and exact offered version. The broker relays
+`engine:remote-update-notices-changed {nodeId}` to subscribed clients when a
+pinned owner's stream signals a refresh.
+
+Any other `engine:*` request is forwarded to `nvpair-engine-manager` verbatim and its response relayed straight back. Local engines use `engine:check-updates` and `engine:update`. For a pinned peer the broker forwards `engine:remote-check-updates` and `engine:remote-update`, and relays `engine:remote-progress` during the update. See the [engine manager's JSON-RPC surface](../nvpair-engine-manager/README.md#json-rpc-surface) for all methods. Lifecycle ops run for minutes (reporting progress via the `engine:install-progress` / `engine:state-changed` push events), so the relay imposes **no broker-side timeout** — fire the request and watch the event stream for the outcome. Error `-32000 "engine-manager not available"` when no engine-manager is supervised.
 
 `engine:set-port` is **not** in that generic set. Like `<engine>-proxy:set-port` it is intercepted and run through the authoritative settings operation, so moving an engine's server port from a port-only caller validates and restarts exactly as the full editor does, and persists as a manifest override that survives a restart. Its response is the engine's `engine:status` result.
 
 #### `settings/<method>` (generic relay)
 
-Any `settings/*` request is forwarded to `nvpair-node-settings` and its response relayed back: `settings/get-force-ports`, `settings/set-force-ports`, `settings/get-cluster-id`, `settings/set-cluster-id`, `settings/get-cluster-auto-sync`, `settings/set-cluster-auto-sync`, `settings/get-cluster-friendly-name`, `settings/set-cluster-friendly-name`. Error `-32000 "node-settings not available"` when no settings worker is supervised.
+Any `settings/*` request is forwarded to `nvpair-node-settings` and its response relayed back: `settings/get-force-ports`, `settings/set-force-ports`, `settings/get-cluster-id`, `settings/set-cluster-id`, `settings/get-cluster-auto-sync`, `settings/set-cluster-auto-sync`, `settings/get-cluster-friendly-name`, `settings/set-cluster-friendly-name`, `settings/get-engine-allow-lan-bind`, `settings/set-engine-allow-lan-bind`. Error `-32000 "node-settings not available"` when no settings worker is supervised.
 
 #### `node/add` / `node/remove` / `nodes/list` (manual nodes)
 

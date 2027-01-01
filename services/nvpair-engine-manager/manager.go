@@ -15,6 +15,8 @@ import (
 
 	"nvpair-shared/applog"
 	"nvpair-shared/clustertrust"
+	"nvpair-shared/engines"
+	enginesettings "nvpair-shared/enginesettings"
 	"nvpair-shared/noderec"
 	"nvpair-shared/reach"
 )
@@ -158,6 +160,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	// (load/unload, JIT auto-load, TTL eviction, pull, delete). Bound to ctx: stops
 	// when the read loop exits below.
 	go m.exec.watchLoaded(ctx)
+	go m.exec.watchUpdates(ctx)
 	go m.watchPeerSettings(ctx)
 
 	// The read blocks on stdin until the parent sends something or closes it, so
@@ -259,6 +262,25 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 			m.codec.Respond(msg.ID, map[string]any{"engines": m.exec.GetInstalled()})
 		}()
 
+	case "engine:check-updates":
+		var p engineParam
+		if !m.parse(msg, &p) || !m.validUpdateEngine(msg, p.Engine) {
+			return
+		}
+		go func() {
+			update, err := m.exec.CheckEngineUpdate(ctx, p.Engine)
+			m.respondOrErr(msg, engineUpdateResult{UpdateAvailable: update}, err)
+		}()
+
+	case "engine:dismiss-update-notice":
+		var p engineUpdateRequest
+		if !m.parse(msg, &p) || !m.validUpdateEngine(msg, p.Engine) {
+			return
+		}
+		go func() {
+			m.respondOrErr(msg, nil, m.exec.DismissUpdateNotice(p.Engine, p.LatestVersion))
+		}()
+
 	// Removes the engines PAIR installed. Long-running — each engine goes
 	// through the full uninstall — so it runs off the read loop like the other
 	// lifecycle operations.
@@ -312,7 +334,7 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 	case "engine:catalog":
 		go m.runCatalog(ctx, msg)
 
-	case "engine:install", "engine:uninstall", "engine:start", "engine:stop", "engine:restart":
+	case "engine:install", "engine:uninstall", "engine:update", "engine:start", "engine:stop", "engine:restart":
 		go m.runOp(ctx, msg)
 
 	case "engine:set-port":
@@ -358,6 +380,7 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 		go func() { m.respondOrErr(msg, nil, wait(ctx)) }()
 
 	case "engine:remote-get-installed", "engine:remote-install", "engine:remote-pull-model",
+		"engine:remote-check-updates", "engine:remote-update", "engine:remote-dismiss-update-notice",
 		"engine:remote-load-model", "engine:remote-unload-model", "engine:remote-delete-model", "engine:remote-cancel-pull",
 		"engine:remote-start", "engine:remote-stop":
 		// Place a remote pull, and a cancel chasing one, here for the same
@@ -376,6 +399,27 @@ func (m *Manager) handleMessage(ctx context.Context, msg *Message) {
 	}
 }
 
+// lanBindAllowed reports the live value of the engine_allow_lan_bind node
+// setting. Engine starts are not hot-path, so this reads through on every
+// call: flipping the setting takes effect immediately, no restart needed.
+// Any read failure denies (fail closed). The loopback-only default holds
+// unless the setting is affirmatively on.
+func (m *Manager) lanBindAllowed(ctx context.Context) bool {
+	raw, err := m.settingsRelay.call(ctx, "settings/get-engine-allow-lan-bind", enginesettings.Request{}, "engine:start")
+	if err != nil {
+		slog.Warn("failed to read engine-allow-lan-bind setting; denying LAN bind", "err", err)
+		return false
+	}
+	var r struct {
+		Value bool `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &r); err != nil {
+		slog.Warn("failed to decode engine-allow-lan-bind setting; denying LAN bind", "err", err)
+		return false
+	}
+	return r.Value
+}
+
 // runOp executes a lifecycle op asynchronously and responds with the
 // engine's resulting status (or an error).
 func (m *Manager) runOp(ctx context.Context, msg *Message) {
@@ -391,12 +435,33 @@ func (m *Manager) runOp(ctx context.Context, msg *Message) {
 		m.codec.RespondError(msg.ID, -32602, "port must be between 0 and 65535")
 		return
 	}
-	if p.Bind != "" && net.ParseIP(p.Bind) == nil {
-		m.codec.RespondError(msg.ID, -32602, "bind must be a valid IP address")
-		return
+	// allowLanBind carries the gate's decision into the launch path:
+	// applyLiteralLaunch re-checks the bind and would fail a start
+	// the gate just approved. The setting is read once, here, so the
+	// gate and the launch agree on the same value.
+	allowLanBind := false
+	if p.Bind != "" {
+		ip := net.ParseIP(p.Bind)
+		if ip == nil {
+			m.codec.RespondError(msg.ID, -32602, "bind must be a valid IP address")
+			return
+		}
+		// Local starts stay on loopback unless the operator has
+		// deliberately opted in: engine APIs are unauthenticated, and
+		// remote starts hard-bind 127.0.0.1 (see controllifecycle.go).
+		// A non-loopback override without the node setting would
+		// silently put them on the LAN. The setting is read live, so
+		// flipping it takes effect on the next start, no restart.
+		if !ip.IsLoopback() {
+			allowLanBind = m.lanBindAllowed(ctx)
+			if !allowLanBind {
+				m.codec.RespondError(msg.ID, -32602, "bind must be a loopback address")
+				return
+			}
+		}
 	}
 	start := func() error {
-		return m.exec.StartWith(ctx, p.Engine, startOpts{Port: p.Port, Bind: p.Bind})
+		return m.exec.StartWith(ctx, p.Engine, startOpts{Port: p.Port, Bind: p.Bind, AllowLanBind: allowLanBind})
 	}
 	var err error
 	switch msg.Method {
@@ -406,6 +471,11 @@ func (m *Manager) runOp(ctx context.Context, msg *Message) {
 		}
 	case "engine:uninstall":
 		err = m.exec.Uninstall(ctx, p.Engine)
+	case "engine:update":
+		if !m.validUpdateEngine(msg, p.Engine) {
+			return
+		}
+		err = m.exec.UpdateEngine(ctx, p.Engine)
 	case "engine:start":
 		err = start()
 	case "engine:stop":
@@ -419,6 +489,10 @@ func (m *Manager) runOp(ctx context.Context, msg *Message) {
 		err = nil
 	}
 	if err != nil {
+		if retryAt := githubUpdateRetryAt(err); msg.Method == "engine:update" && retryAt != 0 {
+			m.codec.RespondErrorData(msg.ID, -32000, err.Error(), map[string]int64{"retryAt": retryAt})
+			return
+		}
 		m.codec.RespondError(msg.ID, -32000, err.Error())
 		return
 	}
@@ -543,6 +617,14 @@ func (m *Manager) applyDiscovery(msg *Message) {
 func (m *Manager) parse(msg *Message, v any) bool {
 	if err := json.Unmarshal(msg.Params, v); err != nil {
 		m.codec.RespondError(msg.ID, -32602, "invalid params: "+err.Error())
+		return false
+	}
+	return true
+}
+
+func (m *Manager) validUpdateEngine(msg *Message, engine string) bool {
+	if _, ok := engines.ByName(engine); !ok {
+		m.codec.RespondError(msg.ID, -32602, fmt.Sprintf("unknown engine %q", engine))
 		return false
 	}
 	return true

@@ -147,6 +147,31 @@ func downloadUntilInterrupted(interrupts int) {
 }
 
 func main() {
+	// Installed and staged test executables each report their own release.
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		if url := os.Getenv("PAIR_TEST_VERSION_GATE"); url != "" {
+			// The helper keeps both output pipes open if the probe is killed.
+			helper := exec.Command(os.Args[0], "wait-for-version", url)
+			helper.Stdout, helper.Stderr = os.Stdout, os.Stderr
+			if err := helper.Run(); err != nil {
+				log.Fatal(err)
+			}
+		}
+		if output, err := os.ReadFile(os.Args[0] + ".version-output"); err == nil {
+			fmt.Fprint(os.Stderr, string(output))
+			return
+		}
+		version, err := os.ReadFile(os.Args[0] + ".version")
+		if err != nil {
+			os.Exit(2)
+		}
+		fmt.Fprintln(os.Stderr, "Warning: could not connect to a running Ollama instance")
+		fmt.Fprintf(os.Stderr, "Warning: client version is %s\n", version)
+		return
+	}
+	if _, err := os.Stat(os.Args[0] + ".fail-start"); err == nil {
+		os.Exit(1)
+	}
 	if path := os.Getenv("PAIR_TEST_ENV_FILE"); path != "" {
 		values := map[string]string{}
 		for _, key := range []string{"OLLAMA_ORIGINS", "PAIR_TEST_LITERAL", "PAIR_TEST_EMPTY", "OLLAMA_HOST", "MODEL_ENDPOINT"} {
@@ -267,10 +292,26 @@ func main() {
 			}
 			fmt.Fprintln(os.Stderr, "Download completed.")
 			return
+		case "wait-for-version":
+			client := http.Client{Timeout: 15 * time.Second}
+			resp, err := client.Get(os.Args[2])
+			if err != nil {
+				log.Fatal(err)
+			}
+			resp.Body.Close()
+			return
 		case "holdoutput": // the helper downloadleavesahelper starts
 			time.Sleep(time.Minute)
 			os.Exit(2)
 		case "daemon", "server":
+			if strings.Join(os.Args[1:], " ") == "daemon status" {
+				if data, err := os.ReadFile(os.Getenv("PAIR_TEST_LMS_STOP")); err == nil && string(data) == `["daemon","down"]` {
+					fmt.Println("LM Studio is not running")
+					return
+				}
+				fmt.Println(os.Getenv("PAIR_TEST_LMS_HOST"))
+				return
+			}
 			if strings.Join(os.Args[1:], " ") == "daemon status --json" {
 				if os.Getenv("PAIR_TEST_LMS_STATUS") == "command-error" {
 					fmt.Fprintln(os.Stderr, "host status unavailable")
@@ -282,6 +323,19 @@ func main() {
 			data, err := json.Marshal(os.Args[1:])
 			if err != nil || os.WriteFile(os.Getenv("PAIR_TEST_LMS_STOP"), data, 0o600) != nil {
 				os.Exit(1)
+			}
+			return
+		case "upgrade":
+			// A staged llmster registers its new executable and waits for Enter on Windows.
+			key, err := bufio.NewReader(os.Stdin).ReadByte()
+			if err != nil || key != '\n' || strings.Join(os.Args[1:], " ") != "upgrade --channel=stable" {
+				os.Exit(1)
+			}
+			if pointer := os.Getenv("PAIR_TEST_LLMSTER_POINTER"); pointer != "" {
+				data, err := os.ReadFile(pointer + ".next")
+				if err != nil || os.WriteFile(pointer, data, 0o600) != nil {
+					os.Exit(1)
+				}
 			}
 			return
 		case "-I": // stand in for the memory probe's Python -I -c invocation
@@ -422,6 +476,25 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 	})
 	// Ollama-shape model API (stateful).
+	mux.HandleFunc("/api/version", func(w http.ResponseWriter, _ *http.Request) {
+		version, err := os.ReadFile(os.Args[0] + ".version")
+		if err == nil {
+			_ = json.NewEncoder(w).Encode(map[string]string{"version": strings.TrimSpace(string(version))})
+		}
+	})
+	mux.HandleFunc("/props", func(w http.ResponseWriter, _ *http.Request) {
+		version, err := os.ReadFile(os.Args[0] + ".version-output")
+		var build int
+		if err == nil {
+			value := strings.TrimPrefix(string(version), "version: ")
+			if _, tagged, ok := strings.Cut(value, "(build "); ok {
+				value = tagged
+			}
+			if _, err := fmt.Sscanf(value, "%d", &build); err == nil {
+				_ = json.NewEncoder(w).Encode(map[string]string{"role": "router", "build_info": fmt.Sprintf("b%d-test", build)})
+			}
+		}
+	})
 	mux.HandleFunc("/api/tags", func(w http.ResponseWriter, r *http.Request) {
 		ms := make([]map[string]string, 0)
 		for _, n := range modelNames() {

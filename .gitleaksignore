@@ -4,3 +4,8 @@
 # Inspected false positives (fork-side allowlist, one fingerprint per line).
 # Upstream NVIDIA test fixture, byte-identical to tag v1.1.1: a fixed hex token the test feeds a fake model source.
 services/nvpair-engine-manager/modelsource_access_test.go:generic-api-key:134
+# Upstream NVIDIA test fixtures, byte-identical to tag v1.2.0: canonical UUID literals in unit tests.
+services/nvpair-node-scanner/enrich_hosts_test.go:generic-api-key:56
+services/nvpair-node-scanner/enrich_hosts_test.go:generic-api-key:87
+services/nvpair-ui-broker/enginesettings_security_test.go:generic-api-key:55
+services/nvpair-ui-broker/manualnodes_persistence_test.go:generic-api-key:141

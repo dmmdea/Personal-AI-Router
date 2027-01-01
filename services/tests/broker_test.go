@@ -41,8 +41,6 @@ import (
 
 	"nvpair-shared/jsonrpc"
 	"nvpair-shared/noderec"
-
-	"github.com/grandcat/zeroconf"
 )
 
 // availableNode mirrors the broker's external camelCase wire shape (see
@@ -73,7 +71,7 @@ type subscriptionResult struct {
 
 func startBroker(t *testing.T) (stdin io.WriteCloser, msgs <-chan jsonrpc.Message, cleanup func()) {
 	t.Helper()
-	cmd := exec.Command(brokerBin, "--scanner-path", scannerBin, "--cluster-dir", t.TempDir())
+	cmd := exec.Command(brokerBin, appendPortBase([]string{"--scanner-path", scannerBin, "--cluster-dir", t.TempDir()}, testPortBase)...)
 	cmd.Stderr = os.Stderr
 
 	stdinPipe, err := cmd.StdinPipe()
@@ -105,18 +103,15 @@ func sendReq(t *testing.T, w io.Writer, id int, method string) {
 	require.NoError(t, err, "write %s request", method)
 }
 
-func registerNodeInfo(t *testing.T, instance string, port int) *zeroconf.Server {
+func registerNodeInfo(t *testing.T, instance, hostLabel string, port int) {
 	t.Helper()
 	// One consolidated _nvpair-node record carrying ni=<port> (the node-info
 	// service). A distinct uuid keeps each stub from colliding with this node's
 	// own record or the others. The daemon browses this, folds it into its
 	// directory, and pushes it to the broker store.
 	txt := []string{"v=1", "uuid=" + instance + "-uuid", fmt.Sprintf("ni=%d", port)}
-	srv, err := zeroconf.Register(instance, nodeRecordService, testDomain, port, txt, nil)
-	require.NoError(t, err, "register %s", instance)
-	t.Cleanup(srv.Shutdown)
-	t.Logf("advertising %s @ %s (ni=%d)", instance, nodeRecordService, port)
-	return srv
+	registerTestAdvertisement(t, instance, nodeRecordService, hostLabel, port, txt)
+	t.Logf("advertising %s @ %s (ni=%d, host=%s)", instance, nodeRecordService, port, hostLabel)
 }
 
 func containsNode(nodes []availableNode, id string) bool {
@@ -188,6 +183,7 @@ func waitForPushContaining(t *testing.T, msgs <-chan jsonrpc.Message, instance s
 }
 
 func TestBroker_RelaysDiscoverySubscriptionAcrossProcesses(t *testing.T) {
+	requireMulticastLoopback(t)
 	const (
 		inst1 = "xproc-broker-1"
 		inst2 = "xproc-broker-2"
@@ -199,7 +195,7 @@ func TestBroker_RelaysDiscoverySubscriptionAcrossProcesses(t *testing.T) {
 
 	// Advertise the first node before the broker starts so it is in the
 	// store by the time we query it.
-	registerNodeInfo(t, inst1, port1)
+	registerNodeInfo(t, inst1, testHostFour, port1)
 
 	stdin, msgs, cleanup := startBroker(t)
 	t.Cleanup(cleanup)
@@ -242,7 +238,7 @@ func TestBroker_RelaysDiscoverySubscriptionAcrossProcesses(t *testing.T) {
 	t.Log("phase 2 OK: subscribe acked and baseline snapshot received")
 
 	// Phase 3 — subscribed: a newly advertised node must be pushed.
-	registerNodeInfo(t, inst2, port2)
+	registerNodeInfo(t, inst2, testHostBrokerTwo, port2)
 	waitForPushContaining(t, msgs, inst2, 25*time.Second)
 	t.Log("phase 3 OK: live push received for new node while subscribed")
 
@@ -275,7 +271,7 @@ func TestBroker_RelaysDiscoverySubscriptionAcrossProcesses(t *testing.T) {
 	// discovered (visible via get-nodes) but must NOT be pushed. Keying
 	// the negative assertion on inst3 (which only exists from now on)
 	// makes it immune to any pre-unsubscribe push still draining.
-	registerNodeInfo(t, inst3, port3)
+	registerNodeInfo(t, inst3, testHostBrokerThree, port3)
 	pollNodeListed(t, stdin, msgs, inst3, 300, 25*time.Second, func(nodes []availableNode) bool {
 		return !containsNode(nodes, inst3)
 	})
@@ -286,9 +282,6 @@ func TestBroker_RelaysDiscoverySubscriptionAcrossProcesses(t *testing.T) {
 // A subsequent discovery query must include that cached hardware under the same
 // host and record identities, without waiting for another collection cycle.
 func TestBroker_IncludesLocalHardwareInQueriesAndUpdates(t *testing.T) {
-	if portBusy(14318) {
-		t.Skip("node-info port 14318 is already in use")
-	}
 	stdin, messages, _, cleanup := startBrokerWith(t, "--node-info-path", nodeInfoBin)
 	t.Cleanup(cleanup)
 	waitForMethod(t, messages, "app:ready", 10*time.Second)
@@ -336,9 +329,10 @@ func TestBroker_IncludesLocalHardwareInQueriesAndUpdates(t *testing.T) {
 // worker and broker must deliver its hardware under the independent manual
 // record, without adopting those claims or marking the entry trusted.
 func TestBroker_DeliversManualPreviewWithoutTrustingPublicIdentity(t *testing.T) {
-	// Manual previews use the default node-info port. A tls_port override would
-	// disable public previews, so use a fixed loopback listener and skip if busy.
-	listener, err := net.Listen("tcp", "127.0.0.1:14318")
+	// Manual previews use the block's node-info port — the broker hands it to
+	// the manual worker as --node-info-port. A tls_port override would disable
+	// public previews, so bind that port here and skip if something squatted it.
+	listener, err := net.Listen("tcp", blockHostPort(t, noderec.ServiceNodeInfo))
 	if err != nil {
 		t.Skipf("hardware preview port unavailable: %v", err)
 	}

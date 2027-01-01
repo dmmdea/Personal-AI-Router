@@ -23,12 +23,13 @@ import (
 // remoteParam is the shared input for the engine:remote-* methods. Fields not
 // relevant to a given method are ignored.
 type remoteParam struct {
-	Node   string          `json:"node"`
-	Engine string          `json:"engine,omitempty"`
-	Start  bool            `json:"start,omitempty"`
-	Port   int             `json:"port,omitempty"`
-	Model  string          `json:"model,omitempty"`
-	Params json.RawMessage `json:"params,omitempty"`
+	LatestVersion string          `json:"latestVersion,omitempty"`
+	Node          string          `json:"node"`
+	Engine        string          `json:"engine,omitempty"`
+	Start         bool            `json:"start,omitempty"`
+	Port          int             `json:"port,omitempty"`
+	Model         string          `json:"model,omitempty"`
+	Params        json.RawMessage `json:"params,omitempty"`
 	// OpID is the client's name for an engine:remote-pull-model, which the
 	// pull's frames and reply carry in place of a minted one; see validOpID.
 	// Only that method reads it.
@@ -428,6 +429,10 @@ func (g *remotePullGate) forgetGenerations(key remotePullKey) {
 	}
 }
 
+// The peer recorded a terminal install/update failure in its registry. The peer owns
+// the corresponding error. A transport or response timeout belongs to the caller.
+const peerEngineOperationFailed = -32001
+
 // runRemote dispatches an engine:remote-* request. It runs on its own goroutine
 // (like the other long ops) so the read loop stays responsive during a
 // multi-minute remote install/pull. order is the place the read loop gave the
@@ -441,6 +446,12 @@ func (m *Manager) runRemote(ctx context.Context, msg *Message, order remoteOrder
 		m.codec.RespondError(msg.ID, -32602, "node is required")
 		return
 	}
+	switch msg.Method {
+	case "engine:remote-check-updates", "engine:remote-update", "engine:remote-dismiss-update-notice":
+		if !m.validUpdateEngine(msg, p.Engine) {
+			return
+		}
+	}
 	peer, ok := m.peers.lookup(p.Node)
 	if !ok {
 		m.codec.RespondError(msg.ID, -32000, "node "+p.Node+" is not a discovered ec peer")
@@ -453,20 +464,37 @@ func (m *Manager) runRemote(ctx context.Context, msg *Message, order remoteOrder
 	}
 
 	switch msg.Method {
+	case "engine:remote-dismiss-update-notice":
+		_, err := client.postJSON(ctx, controlDismissUpdateNoticePath, p.Engine, engineUpdateRequest{Engine: p.Engine, LatestVersion: p.LatestVersion})
+		m.respondOrErr(msg, nil, err)
+
 	case "engine:remote-get-installed":
 		res, err := client.getEngines(ctx)
 		m.respondOrErr(msg, res, err)
 
-	case "engine:remote-install":
+	case "engine:remote-check-updates":
+		result, err := client.checkUpdates(ctx, p.Engine)
+		m.respondOrErr(msg, result, err)
+
+	case "engine:remote-install", "engine:remote-update":
 		if p.Engine == "" {
 			m.codec.RespondError(msg.ID, -32602, "engine is required")
 			return
 		}
 		opID := newOpID()
-		body := installRequest{OpID: opID, Engine: p.Engine, Start: p.Start}
-		terminal, err := client.stream(ctx, controlInstallPath, body, m.remoteProgressFn(opID, peer.nodeID), nil)
+		path := controlInstallPath
+		var body any = installRequest{OpID: opID, Engine: p.Engine, Start: p.Start}
+		if msg.Method == "engine:remote-update" {
+			path = controlUpdatePath
+			body = engineUpdateRequest{OpID: opID, Engine: p.Engine}
+		}
+		terminal, err := client.stream(ctx, path, body, m.remoteProgressFn(opID, peer.nodeID), nil)
 		if err != nil {
-			m.codec.RespondError(msg.ID, -32000, err.Error())
+			code := -32000
+			if terminal.Type == "error" && terminal.Reported {
+				code = peerEngineOperationFailed
+			}
+			m.codec.RespondError(msg.ID, code, err.Error())
 			return
 		}
 		m.codec.Respond(msg.ID, map[string]any{"opId": opID, "status": terminal.Status})

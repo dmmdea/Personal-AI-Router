@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"regexp"
@@ -15,11 +16,15 @@ import (
 	"time"
 
 	"eapnoob"
+	"nvpair-shared/nodeid"
 )
 
 // pairingInfoVersion is the schema version of the PairingInfo object embedded in
 // EAP-NOOB ServerInfo/PeerInfo (§7.2).
 const pairingInfoVersion = 2
+
+// A new budget requires a new, locally initiated invite.
+const maxIncorrectPINs = 3
 
 // legacyAdmissionEpoch is the deterministic incarnation assigned to peers from
 // the v1 protocol and pre-admission on-disk state. Those peers had no admission
@@ -29,25 +34,10 @@ const legacyAdmissionEpoch uint64 = 1
 // pinPattern matches a well-formed six-digit PIN (§7.6).
 var pinPattern = regexp.MustCompile(`^[0-9]{6}$`)
 
-// PairingInfo is the object each side puts in EAP-NOOB ServerInfo (inviter) /
-// PeerInfo (joiner). It binds the node's cert and identity into the Hoob and the
-// Completion MACs (§7.2). Identical schema both directions.
-type PairingInfo struct {
-	V                   int    `json:"v"`
-	NodeUUID            string `json:"nodeUuid"`
-	NodeID              string `json:"nodeId"`
-	Name                string `json:"name"`
-	ClusterID           string `json:"clusterId"`
-	AdmissionEpoch      uint64 `json:"admissionEpoch,omitempty"`
-	ClusterFriendlyName string `json:"clusterFriendlyName"`
-	Addr                string `json:"addr,omitempty"`
-	Cert                string `json:"cert"`
-}
-
 // localPairingInfo builds this node's PairingInfo. addr is the inviter's
 // reachable host:port for the joiner-driven Completion Exchange; it is required
 // on the inviter's ServerInfo and optional on the joiner's PeerInfo.
-func (m *Manager) localPairingInfo(addr string, admissionEpoch ...uint64) *PairingInfo {
+func (m *Manager) localPairingInfo(addr string, admissionEpoch ...uint64) eapnoob.PairingInfo {
 	cid, friendly := m.clusterIdentity()
 	epoch := uint64(0)
 	if len(admissionEpoch) > 0 {
@@ -55,7 +45,7 @@ func (m *Manager) localPairingInfo(addr string, admissionEpoch ...uint64) *Pairi
 	} else if admissionCID, current := m.currentAdmission(); admissionCID == cid {
 		epoch = current
 	}
-	return &PairingInfo{
+	return eapnoob.PairingInfo{
 		V:                   pairingInfoVersion,
 		NodeUUID:            m.identity.NodeUUID,
 		NodeID:              m.identity.NodeID,
@@ -68,30 +58,24 @@ func (m *Manager) localPairingInfo(addr string, admissionEpoch ...uint64) *Pairi
 	}
 }
 
-// toMap renders the PairingInfo as the map[string]any the eap-noob config
-// expects for ServerInfo/PeerInfo.
-func (pi *PairingInfo) toMap() (map[string]any, error) {
-	b, err := json.Marshal(pi)
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]any
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, err
-	}
-	return m, nil
-}
+// errNonCanonicalNodeUUID is returned for a PairingInfo whose nodeUuid is not a
+// canonical UUID. The joiner reports it to the inviter as a rejection so the
+// inviter can show the failure at once instead of waiting for the invite to expire.
+var errNonCanonicalNodeUUID = errors.New("PairingInfo nodeUuid is not a canonical UUID")
 
 // parsePairingInfo decodes a peer's PairingInfo from the authenticated EAP-NOOB
 // transcript and validates that the embedded cert's principal matches its
 // nodeUuid (§7.2: a PairingInfo whose cert CN/URI != nodeUuid is rejected).
-func parsePairingInfo(raw []byte) (*PairingInfo, *x509.Certificate, error) {
-	var pi PairingInfo
+func parsePairingInfo(raw []byte) (*eapnoob.PairingInfo, *x509.Certificate, error) {
+	var pi eapnoob.PairingInfo
 	if err := json.Unmarshal(raw, &pi); err != nil {
 		return nil, nil, fmt.Errorf("decode PairingInfo: %w", err)
 	}
 	if pi.NodeUUID == "" {
 		return nil, nil, fmt.Errorf("PairingInfo missing nodeUuid")
+	}
+	if !nodeid.IsCanonicalUUID(pi.NodeUUID) {
+		return nil, nil, errNonCanonicalNodeUUID
 	}
 	block, _ := pem.Decode([]byte(pi.Cert))
 	if block == nil || block.Type != "CERTIFICATE" {
@@ -137,18 +121,6 @@ func noobFromPIN(pin string) []byte {
 	return b
 }
 
-// newPairingServer builds the inviter-side EAP-NOOB Server, server-to-peer OOB
-// only (Dirs=2), carrying this node's PairingInfo as ServerInfo.
-func newPairingServer(info map[string]any) *eapnoob.Server {
-	return eapnoob.NewServer(eapnoob.ServerConfig{Dirs: 2, ServerInfo: info}, nil)
-}
-
-// newPairingPeer builds the joiner-side EAP-NOOB Peer preferring server-to-peer
-// OOB (PreferDir=2), carrying this node's PairingInfo as PeerInfo.
-func newPairingPeer(info map[string]any) *eapnoob.Peer {
-	return eapnoob.NewPeer(eapnoob.PeerConfig{PreferDir: 2, PeerInfo: info}, nil)
-}
-
 // pairingRole fixes which EAP-NOOB role a session plays for its whole lifetime.
 type pairingRole int
 
@@ -161,12 +133,13 @@ const (
 // kept alive across the separate HTTP requests of the Initial and Completion
 // exchanges and the human PIN step in between (§7.2). Keyed by inviteId.
 type pairingSession struct {
-	inviteID  string
-	role      pairingRole
-	createdAt int64
-	server    *eapnoob.Server // set for roleInviter
-	peer      *eapnoob.Peer   // set for roleJoiner
-	addr      string          // inviter listening host:port (joiner drives Completion here)
+	incorrectPINs int // inviter only, guarded by mu
+	inviteID      string
+	role          pairingRole
+	createdAt     int64
+	server        *eapnoob.Server // set for roleInviter
+	peer          *eapnoob.Peer   // set for roleJoiner
+	addr          string          // inviter listening host:port (joiner drives Completion here)
 	// joinerAddr is the target host:port the inviter POSTed the Initial Exchange
 	// to (set for roleInviter). It lets the inviter best-effort notify the joiner
 	// on cancel so the joiner's pending prompt clears.
@@ -183,7 +156,7 @@ type pairingSession struct {
 	// peerPairing / peerCert hold the other side's authenticated PairingInfo,
 	// captured when the Initial Exchange completes (joiner) or at Registered
 	// (inviter), for pinning and cluster adoption.
-	peerPairing *PairingInfo
+	peerPairing *eapnoob.PairingInfo
 	peerCert    *x509.Certificate
 	// localAdmissionEpoch is this node's reserved admission incarnation carried
 	// in its authenticated PairingInfo. It is activated only if the joiner
@@ -195,6 +168,10 @@ type pairingSession struct {
 	peerSrcIP string
 	// invitedEmitted guards the one-shot cluster:invite-received notification.
 	invitedEmitted bool
+	// initialDone is set on the inviter once its Initial Exchange has finished
+	// and the PIN noob is injected. The session is registered, and the invite
+	// published, before that, so Completion messages are refused until it is set.
+	initialDone bool
 	// The inviter keeps a successful Completion session until the joiner
 	// acknowledges its own durable commit. This makes a lost EAP-Success response
 	// retryable and lets a post-success joiner failure roll the inviter back.

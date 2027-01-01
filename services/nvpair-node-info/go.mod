@@ -4,9 +4,9 @@ go 1.26.0
 
 require (
 	github.com/jaypipes/ghw v0.27.0
-	github.com/shirou/gopsutil/v4 v4.26.11
+	github.com/shirou/gopsutil/v4 v4.26.12
 	github.com/stretchr/testify v1.12.1
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	howett.net/plist v1.0.2-0.20250314012144-ee69052608d9
 	nvpair-shared v0.0.0-00010101000000-000000000000
 )

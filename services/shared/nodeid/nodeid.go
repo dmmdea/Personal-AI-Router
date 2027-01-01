@@ -5,6 +5,9 @@
 // subprocess can advertise so peers can tell two hosts apart even when they
 // share a hostname (the mDNS instance name defaults to os.Hostname(), so a
 // hostname collision otherwise silently merges two machines into one node).
+// The same UUID also fixes the host label PAIR advertises beside it
+// (noderec.HostLabel), so an identity that cannot be saved and re-mints on
+// every start renames the host as well.
 //
 // It reuses the nvpair-cluster-manager's persisted cryptographic identity
 // (<config>/cluster/identity.json) when present, so a host presents one UUID
@@ -18,6 +21,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -33,7 +37,9 @@ type idFile struct {
 // Resolve returns a stable per-host node UUID. baseDir overrides the base
 // config directory (empty selects the shared default, matching the other
 // subprocesses). It prefers the cluster-manager's identity.json UUID, then its
-// own persisted node-id.json, and otherwise mints and persists a new UUID.
+// own persisted node-id.json, and otherwise mints and persists a new UUID. A
+// node-id.json that holds a non-canonical identifier is replaced with a freshly
+// minted canonical one.
 func Resolve(baseDir string) string {
 	base := baseDir
 	if base == "" {
@@ -48,15 +54,54 @@ func Resolve(baseDir string) string {
 
 	idPath := filepath.Join(base, "node-id.json")
 	if u := readUUID(idPath); u != "" {
-		return u
+		if IsCanonicalUUID(u) {
+			return u
+		}
+		// An earlier build accepted any identifier here. Peers and the cluster
+		// manager only accept canonical UUIDs, and every process on this host
+		// must agree on one value, so replace it now, before any worker is
+		// handed it, rather than let the cluster manager mint a different one
+		// after the others have already started with this one.
+		slog.Warn("stored node id is not a canonical UUID; replacing it (peers paired under the previous id must pair again)",
+			"path", idPath)
 	}
 
 	u, err := newUUIDv4()
 	if err != nil {
 		return ""
 	}
-	_ = persist(idPath, u) // best effort; an unpersisted UUID is still usable for this run
+	if err := persist(idPath, u); err != nil {
+		// The UUID is still usable for this run, but nothing reached disk, so the
+		// next start mints a different one and both names derived from it move:
+		// the node UUID in TXT and the host label advertised with it. This is the
+		// only place that can tell "read from disk" from "minted but unsaved", so
+		// the failed write is reported here rather than as a provenance flag.
+		slog.Warn("node identity could not be persisted; the advertised node UUID and host label will change on every start",
+			"path", idPath, "err", err)
+	}
 	return u
+}
+
+// IsCanonicalUUID reports whether s is a lowercase 8-4-4-4-12 hexadecimal UUID,
+// the only form a node mints. Peer identifiers become filenames in the trust
+// store and map keys everywhere else, so anything else is rejected at the edge.
+func IsCanonicalUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func readUUID(path string) string {
