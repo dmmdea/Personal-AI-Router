@@ -13,6 +13,7 @@ type BridgeState = ReturnType<typeof getModularBridgeState>
 const mocks = vi.hoisted(() => ({
     state: {
         getSelfId: vi.fn<BridgeState['getSelfId']>(),
+        isViewOnlyNode: vi.fn<BridgeState['isViewOnlyNode']>(() => false),
         canCheckEngineUpdate: vi.fn<BridgeState['canCheckEngineUpdate']>(),
         beginLocalEngineOp: vi.fn<BridgeState['beginLocalEngineOp']>(),
         clearPendingEngineOp: vi.fn<BridgeState['clearPendingEngineOp']>()

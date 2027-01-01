@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Button, Flex, Stack } from '@nvidia/foundations-react-core'
+import { Button, Flex, Stack, Text } from '@nvidia/foundations-react-core'
 import { BarChartOutlined, SettingsOutlined } from '@/ui/components/icons'
 import { DismissibleTooltip } from '@/ui/components/DismissibleTooltip/DismissibleTooltip'
 import type { NodeItem } from '@/shared/types/nodes'
 import { useMetricsStore } from '@/ui/stores/metrics.store'
 import { useConnectionStore } from '@/ui/stores/connection.store'
 import { useOverviewUiStore } from '@/ui/stores/overview-ui.store'
-import { useNodeActiveJobCount } from '@/ui/stores/workloads.store'
+import { useNodeActiveJobCount, useNodeHasRunningJob } from '@/ui/stores/workloads.store'
+import { getWorkloadStateColor } from '@/ui/utils/colors'
+import { WORKLOAD_COLOR_MAP } from '@/ui/constants/colors'
 import { getGpuColor, getVramColor } from '@/ui/utils/colors'
 import GpuRadialChartSvg from '@/ui/components/GpuRadialChartSvg'
 import NodeLabel from './NodeLabel'
@@ -23,6 +25,7 @@ import NodeChartLegend from './NodeChartLegend'
 import { buildRadialChartMetrics } from '@/ui/utils/build-radial-chart-metrics'
 import { hasInferenceReadyGpu, isGpuInferenceReady } from '@/ui/utils/gpu-inference'
 import { memoryUsedBytes, usagePercent } from '@/ui/utils/hardware-rows'
+import { nodeCardControls } from '@/ui/utils/node-card-controls'
 import NodeEnginesInline from './NodeEnginesInline'
 import NodeEngineSettings from './NodeEngineSettings'
 
@@ -35,6 +38,9 @@ interface NodeCardDetailsProps {
 function NodeCardDetails({ node }: NodeCardDetailsProps) {
     const nodeMetrics = useMetricsStore(state => state.nodeMetrics.get(node.id))
     const isLocal = useConnectionStore(state => state.selfId === node.id)
+    // A view-only node is an untrusted machine shown for its telemetry: the card
+    // offers nothing to click, and nothing here can reach an engine or the cluster.
+    const controls = nodeCardControls(node)
     const [isExpanded, setIsExpanded] = useState(false)
     const [isEngineSettingsExpanded, setIsEngineSettingsExpanded] = useState(false)
     // Mount the heavy engine editor only after the first expand so N node cards
@@ -119,7 +125,9 @@ function NodeCardDetails({ node }: NodeCardDetailsProps) {
         const memUsage = nodeMetrics ? getLatestValue(nodeMetrics.memoryUsage) : 0
         return {
             model: node.topology.cpu.model,
-            usage: Math.round(cpuUsage),
+            // Floored like every other usage figure (NodePerformance, hardware-rows),
+            // so the legend and the expanded panel never disagree by one.
+            usage: Math.floor(cpuUsage),
             usageColor: CHART_COLORS.CPU,
             temperature: nodeMetrics?.cpuTemperature ?? 0,
             power: nodeMetrics?.cpuPower ?? 0,
@@ -131,6 +139,13 @@ function NodeCardDetails({ node }: NodeCardDetailsProps) {
     }, [hasGpu, node, nodeMetrics])
 
     const jobCount = useNodeActiveJobCount(node.id)
+    // The ring takes the node's colour only while a job RUNS there. A node with
+    // only queued jobs gets the queued colour, the same as their lines, so a
+    // halo no longer says "working" about a node that is still waiting.
+    const hasRunningJob = useNodeHasRunningJob(node.id)
+    const ringColor = hasRunningJob
+        ? baseColor
+        : WORKLOAD_COLOR_MAP[getWorkloadStateColor('queued')]
 
     // Performance chart and engine settings are mutually exclusive — opening one
     // collapses the other so only a single section is ever expanded per card.
@@ -157,6 +172,10 @@ function NodeCardDetails({ node }: NodeCardDetailsProps) {
     // modal, tray) to reveal this node's engine settings and scroll to it.
     useEffect(() => {
         if (focusNodeId !== node.id) return
+        if (!controls.engineSettings) {
+            consumeFocusNode()
+            return
+        }
         setIsEngineSettingsExpanded(true)
         setHasOpenedEngineSettings(true)
         setIsExpanded(false)
@@ -164,7 +183,7 @@ function NodeCardDetails({ node }: NodeCardDetailsProps) {
         requestAnimationFrame(() => {
             containerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
         })
-    }, [focusNodeId, node.id, consumeFocusNode])
+    }, [focusNodeId, node.id, controls.engineSettings, consumeFocusNode])
 
     // Re-clip while the accordion animates open or closed; the onTransitionEnd
     // below re-enables overflow-visible once a fully-open transition finishes.
@@ -205,36 +224,44 @@ function NodeCardDetails({ node }: NodeCardDetailsProps) {
         }
     }, [measure, scheduleResize])
 
+    const hasExpandButtons = controls.performanceChart || controls.engineSettings
+
     const expandButtons = (placement: 'left' | 'top') => (
         <>
-            <DismissibleTooltip slotContent="Show performance" placement={placement}>
-                <Button
-                    kind={isExpanded ? 'primary' : 'tertiary'}
-                    color="neutral"
-                    size="tiny"
-                    className="px-2"
-                    onClick={togglePerformance}
-                    aria-label={
-                        isExpanded ? 'Collapse performance metrics' : 'Expand performance metrics'
-                    }
-                    aria-expanded={isExpanded}
-                >
-                    <BarChartOutlined style={{ fontSize: 14 }} />
-                </Button>
-            </DismissibleTooltip>
-            <DismissibleTooltip slotContent="Show engine settings" placement={placement}>
-                <Button
-                    kind={isEngineSettingsExpanded ? 'primary' : 'tertiary'}
-                    color="neutral"
-                    size="tiny"
-                    className="px-2"
-                    onClick={toggleEngineSettings}
-                    aria-label="Engine settings"
-                    aria-expanded={isEngineSettingsExpanded}
-                >
-                    <SettingsOutlined style={{ fontSize: 14 }} />
-                </Button>
-            </DismissibleTooltip>
+            {controls.performanceChart && (
+                <DismissibleTooltip slotContent="Show performance" placement={placement}>
+                    <Button
+                        kind={isExpanded ? 'primary' : 'tertiary'}
+                        color="neutral"
+                        size="tiny"
+                        className="px-2"
+                        onClick={togglePerformance}
+                        aria-label={
+                            isExpanded
+                                ? 'Collapse performance metrics'
+                                : 'Expand performance metrics'
+                        }
+                        aria-expanded={isExpanded}
+                    >
+                        <BarChartOutlined style={{ fontSize: 14 }} />
+                    </Button>
+                </DismissibleTooltip>
+            )}
+            {controls.engineSettings && (
+                <DismissibleTooltip slotContent="Show engine settings" placement={placement}>
+                    <Button
+                        kind={isEngineSettingsExpanded ? 'primary' : 'tertiary'}
+                        color="neutral"
+                        size="tiny"
+                        className="px-2"
+                        onClick={toggleEngineSettings}
+                        aria-label="Engine settings"
+                        aria-expanded={isEngineSettingsExpanded}
+                    >
+                        <SettingsOutlined style={{ fontSize: 14 }} />
+                    </Button>
+                </DismissibleTooltip>
+            )}
         </>
     )
 
@@ -260,7 +287,7 @@ function NodeCardDetails({ node }: NodeCardDetailsProps) {
                                 >
                                     {metricsReady ? (
                                         <>
-                                            <NodeActive show={jobCount > 0} color={baseColor} />
+                                            <NodeActive show={jobCount > 0} color={ringColor} />
                                             <GpuRadialChartSvg
                                                 metrics={chartMetrics}
                                                 size={chartSize}
@@ -289,7 +316,18 @@ function NodeCardDetails({ node }: NodeCardDetailsProps) {
                                 ipAddress={node.ipAddress}
                                 gpuLabels={gpuLabels}
                                 isLocal={isLocal}
+                                isViewOnly={node.viewOnly}
                             />
+                            {node.gpuReadingsStale && (
+                                // The node answers but its GPU sampler has stopped:
+                                // the figures below are the last ones it took.
+                                <Text
+                                    kind="body/regular/sm"
+                                    style={{ color: 'var(--text-color-feedback-warning)' }}
+                                >
+                                    GPU readings stopped updating
+                                </Text>
+                            )}
                         </div>
                         <Flex
                             align="center"
@@ -297,32 +335,34 @@ function NodeCardDetails({ node }: NodeCardDetailsProps) {
                             gap="4"
                             className="shrink min-w-0 ml-1 -mt-1"
                         >
-                            <NodeEnginesInline nodeId={node.id} />
+                            {controls.engineToggles && <NodeEnginesInline nodeId={node.id} />}
                         </Flex>
-                        {isNarrow && (
+                        {isNarrow && hasExpandButtons && (
                             <Flex align="center" gap="2" className="ml-1 -mt-0.5">
                                 {expandButtons('top')}
                             </Flex>
                         )}
                     </Stack>
 
-                    {!isNarrow && (
+                    {!isNarrow && hasExpandButtons && (
                         <Stack className="shrink-0 mt-1" gap="2">
                             {expandButtons('left')}
                         </Stack>
                     )}
                 </Flex>
-                <div
-                    style={{
-                        display: 'grid',
-                        gridTemplateRows: isExpanded && metricsReady ? '1fr' : '0fr',
-                        transition: 'grid-template-rows 0.25s ease'
-                    }}
-                >
-                    <div className="overflow-hidden min-h-0">
-                        <NodePerformance node={node} className="mt-5" />
+                {controls.performanceChart && (
+                    <div
+                        style={{
+                            display: 'grid',
+                            gridTemplateRows: isExpanded && metricsReady ? '1fr' : '0fr',
+                            transition: 'grid-template-rows 0.25s ease'
+                        }}
+                    >
+                        <div className="overflow-hidden min-h-0">
+                            <NodePerformance node={node} className="mt-5" />
+                        </div>
                     </div>
-                </div>
+                )}
                 <div
                     style={{
                         display: 'grid',
@@ -345,7 +385,7 @@ function NodeCardDetails({ node }: NodeCardDetailsProps) {
                                 : 'overflow-hidden'
                         }`}
                     >
-                        {hasOpenedEngineSettings && (
+                        {controls.engineSettings && hasOpenedEngineSettings && (
                             <div className="mt-4">
                                 <NodeEngineSettings nodeId={node.id} />
                             </div>

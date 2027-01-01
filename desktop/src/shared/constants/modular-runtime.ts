@@ -15,6 +15,27 @@ export const MODULAR_CLUSTER_MANAGER_PORT = 14321
 
 export const MODULAR_OPENAI_API_BASE_PATH = '/v1'
 
+// The direct `/v1/node-info` HTTP poll. A cluster member's hardware comes from
+// the broker (`discovery:node-info`); this poll is the one HTTP exception left in
+// Electron, and it asks only the configured view-only machines (see
+// view-only-nodes.ts), which the broker never discovers. Healthy machines use
+// this cadence; repeated failures back off to the cap below.
+export const MODULAR_NODE_INFO_PATH = '/v1/node-info'
+// `nvpair-node-info`'s default listen port (the default of its `--port` flag).
+export const MODULAR_NODE_INFO_DEFAULT_PORT = 14318
+export const MODULAR_NODE_INFO_POLL_INTERVAL_MS = 2_000
+export const MODULAR_NODE_INFO_POLL_BACKOFF_MAX_MS = 30_000
+// One attempt against one address.
+export const MODULAR_NODE_INFO_POLL_TIMEOUT_MS = 1_500
+// How long a machine whose every address failed is checked at its top-ranked
+// address alone before the full list is walked again.
+export const MODULAR_NODE_INFO_WALK_COOLDOWN_MS = 10_000
+// The most a node-info answer may weigh, counted after any content decoding. A
+// real answer is a few KiB; the cap exists because the poller reads whatever
+// answers at an address it did not choose, and a configured view-only node is
+// not trusted at all.
+export const MODULAR_NODE_INFO_MAX_BODY_BYTES = 256 * 1024
+
 // Log levels accepted by every backend binary's shared `applog` package
 // (`--log-level` flag / `log/set-level` JSON-RPC). Order is least→most severe.
 export const MODULAR_LOG_LEVELS = ['debug', 'info', 'warn', 'error'] as const
